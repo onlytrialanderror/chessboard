@@ -896,7 +896,7 @@ bool            is_check_mate( TableState* ptr_table_state ){
 }
 bool            is_check_mate( const char* fen_string ){
     TableState ts;
-    get_table_state(fen_string,&ts);
+    if( get_table_state(fen_string,&ts) == false ) return false;
     return is_check_mate( &ts );
 }
 

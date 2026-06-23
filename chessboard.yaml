@@ -41,6 +41,12 @@ logger:
   level: ERROR
 
 # -----------------------------------------------------------------------------
+# API settings (e.g. for Home Assistant integration, not used in this project but required for some components)
+# -----------------------------------------------------------------------------
+api:
+  reboot_timeout: 0s
+
+# -----------------------------------------------------------------------------
 # Over-the-air update settings
 # -----------------------------------------------------------------------------
 ota:
@@ -725,9 +731,9 @@ globals:
     initial_value: 'false'
 
   - id: lichess_queue
-    type: std::deque<std::string>
+    type: std::vector<std::string>
     restore_value: no
-    initial_value: 'std::deque<std::string>()'
+    initial_value: 'std::vector<std::string>()'
 
   - id: lichess_draining
     type: bool
@@ -4449,7 +4455,7 @@ script:
             - lambda: |-
                 // pop next message
                 std::string msg = id(lichess_queue).front();
-                id(lichess_queue).pop_front();
+                id(lichess_queue).erase(id(lichess_queue).begin());
 
                 // call your actual handler (make it take a string arg)
                 id(lichess_handle_response).execute(msg);
