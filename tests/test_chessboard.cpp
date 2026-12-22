@@ -10,6 +10,28 @@ using chess_validator::get_table_state;
 using chess_validator::is_move_invalid;
 using chess_validator::VALID;
 
+TableState position_from_fen(const char *fen) {
+    TableState position;
+    assert(get_table_state(fen, &position));
+    return position;
+}
+
+std::array<int, 64> sensed_board(const TableState &position) {
+    std::array<int, 64> occupancy{};
+    for (int square = 0; square < 64; ++square) {
+        occupancy[square] = chessboard_logic::occupied_color(position.map[square]);
+    }
+    return occupancy;
+}
+
+std::optional<chessboard_logic::BoardMove> preview_move(
+    const TableState &position, const std::array<int, 64> &occupancy,
+    std::string_view expected = {}, bool validate = true) {
+    chess_validator::INVALID_REASON reason;
+    return chessboard_logic::prepare_board_move(position, occupancy,
+        chessboard_logic::compare_board(position, occupancy), 'q', expected, validate, reason);
+}
+
 void test_moves() {
     const char *initial = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
     assert(is_move_invalid(initial, "e2e4") == VALID);
@@ -19,14 +41,111 @@ void test_moves() {
     assert(is_move_invalid("4k3/8/8/8/8/3n4/4P3/4K3 w - - 0 1", "e2d3") == VALID);
     assert(is_move_invalid("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 2", "e5d6") == VALID);
     assert(is_move_invalid("4k3/8/8/4P3/8/8/8/4K3 w - d6 0 2", "e5d6") != VALID);
+}
 
-    std::array<int, 64> differences{};
-    differences[60] = differences[63] = -1;
-    differences[61] = differences[55] = 1;
-    assert(!chessboard_logic::matches_castling(differences, 60, 62, 63, 61));
-    differences[55] = 0;
-    differences[62] = 1;
-    assert(chessboard_logic::matches_castling(differences, 60, 62, 63, 61));
+void test_board_move_preview() {
+    const auto &initial = chessboard_logic::starting_position();
+    assert(!chessboard_logic::has_played_moves(initial));
+    auto sensors = sensed_board(initial);
+    sensors[52] = 0;
+    sensors[36] = 1;
+    assert(!preview_move(initial, sensors, "d2d4"));
+    const auto e4 = preview_move(initial, sensors);
+    assert(e4 && e4->uci == "e2e4" && e4->pgn == "e4");
+    assert(chessboard_logic::white_to_move(initial) && !chessboard_logic::has_played_moves(initial));
+    assert(!chessboard_logic::white_to_move(e4->position));
+    assert(chessboard_logic::matches_board(e4->position, sensors));
+    assert(std::string(chess_validator::to_fen_string(&e4->position)) ==
+           "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1");
+    assert(chessboard_logic::repetition_key(e4->position).back() == '-');
+
+    sensors[6] = 0;
+    sensors[21] = -1;
+    const auto nf6 = preview_move(e4->position, sensors, "g8f6");
+    assert(nf6 && chessboard_logic::white_to_move(nf6->position));
+    assert(nf6->position.move_counter == 2 && nf6->position.half_move_clock == 1);
+    assert(nf6->position.en_passant_index == -1);
+}
+
+void test_special_moves_from_sensors() {
+    const auto castling = position_from_fen("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 7 11");
+    auto sensors = sensed_board(castling);
+    sensors[60] = 0;
+    sensors[62] = 1;
+    assert(!preview_move(castling, sensors));
+    sensors[63] = 0;
+    sensors[55] = 1;
+    assert(!preview_move(castling, sensors));
+    sensors[55] = 0;
+    sensors[61] = 1;
+    const auto castle = preview_move(castling, sensors);
+    assert(castle && castle->pgn == "O-O");
+    assert(std::string(chess_validator::to_fen_string(&castle->position)) ==
+           "r3k2r/8/8/8/8/8/8/R4RK1 b kq - 8 11");
+
+    sensors[4] = sensors[0] = 0;
+    sensors[2] = sensors[3] = -1;
+    const auto long_castle = preview_move(castle->position, sensors, "e8c8");
+    assert(long_castle && long_castle->pgn == "O-O-O");
+    assert(std::string(chess_validator::to_fen_string(&long_castle->position)) ==
+           "2kr3r/8/8/8/8/8/8/R4RK1 w - - 9 12");
+
+    const auto before_capture = position_from_fen("r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 7 11");
+    sensors = sensed_board(before_capture);
+    sensors[0] = 0;
+    sensors[56] = -1;
+    const auto capture = preview_move(before_capture, sensors);
+    assert(capture && std::string(chess_validator::to_fen_string(&capture->position)) ==
+           "4k2r/8/8/8/8/8/8/r3K2R w Kk - 0 12");
+
+    const auto ep = position_from_fen("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 2");
+    sensors = sensed_board(ep);
+    sensors[28] = 0;
+    sensors[19] = 1;
+    assert(!preview_move(ep, sensors));
+    sensors[27] = 0;
+    const auto ep_capture = preview_move(ep, sensors);
+    assert(ep_capture && ep_capture->uci == "e5d6");
+    assert(std::string(chess_validator::to_fen_string(&ep_capture->position)) ==
+           "4k3/8/3P4/8/8/8/8/4K3 b - - 0 2");
+
+    const auto promotion = position_from_fen("4k3/P7/8/8/8/8/8/4K3 w - - 0 8");
+    sensors = sensed_board(promotion);
+    sensors[8] = 0;
+    sensors[0] = 1;
+    const auto queen = preview_move(promotion, sensors);
+    const auto knight = preview_move(promotion, sensors, "a7a8n");
+    assert(queen && queen->uci == "a7a8q" && queen->pgn == "a8=Q+");
+    assert(knight && knight->uci == "a7a8n" && knight->pgn == "a8=N");
+    assert(std::string(chess_validator::to_fen_string(&knight->position)) ==
+           "N3k3/8/8/8/8/8/8/4K3 b - - 0 8");
+    assert(std::string(knight->result) == "1/2-1/2");
+
+    const auto before_mate = position_from_fen("7k/5Q2/6K1/8/8/8/8/8 w - - 0 1");
+    sensors = sensed_board(before_mate);
+    sensors[13] = 0;
+    sensors[14] = 1;
+    const auto mate = preview_move(before_mate, sensors);
+    assert(mate && mate->pgn == "Qg7#" && std::string(mate->result) == "1-0");
+}
+
+void test_unchecked_board_move() {
+    const auto position = position_from_fen("4k3/8/8/8/3K4/8/8/R6R w - - 3 2");
+    auto sensors = sensed_board(position);
+    sensors[35] = 0;
+    sensors[37] = 1;
+    // The disabled validator still waits at the same two-square distance
+    // for a potential castling operation, as the firmware did previously.
+    assert(!preview_move(position, sensors, {}, false));
+
+    sensors = sensed_board(position);
+    sensors[56] = 0;
+    sensors[49] = 1;
+    assert(!preview_move(position, sensors));
+    const auto unchecked = preview_move(position, sensors, {}, false);
+    assert(unchecked && unchecked->uci == "a1b2" && unchecked->result[0] == '\0');
+    assert(std::string(chess_validator::to_fen_string(&unchecked->position)) ==
+           "4k3/8/8/8/3K4/8/1R6/7R b - - 4 2");
 }
 
 void test_fen_and_results() {
@@ -53,7 +172,9 @@ void test_fen_and_results() {
 }
 
 void test_repetition() {
-    using chessboard_logic::repetition_key;
+    const auto repetition_key = [](const char *fen) {
+        return chessboard_logic::repetition_key(position_from_fen(fen));
+    };
     assert(repetition_key("4k3/8/8/8/8/8/8/4K2R w K - 0 1") ==
            repetition_key("4k3/8/8/8/8/8/8/4K2R w K - 8 9"));
     assert(repetition_key("4k3/8/8/8/8/8/8/4K2R w K - 0 1") !=
@@ -96,6 +217,9 @@ void test_clock_and_online_history() {
 
 int main() {
     test_moves();
+    test_board_move_preview();
+    test_special_moves_from_sensors();
+    test_unchecked_board_move();
     test_fen_and_results();
     test_repetition();
     test_clock_and_online_history();

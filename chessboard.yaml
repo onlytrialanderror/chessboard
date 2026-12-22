@@ -343,79 +343,11 @@ globals:
     type: float
     initial_value: '0.00'
 
-  # Initial FEN position as array (standard chess starting position)
-  - id: fen_position_init
-    type: std::array<char, 71>
-    initial_value: |-
-      {
-        'r','n','b','q','k','b','n','r',
-        'p','p','p','p','p','p','p','p',
-        '0','0','0','0','0','0','0','0',
-        '0','0','0','0','0','0','0','0',
-        '0','0','0','0','0','0','0','0',
-        '0','0','0','0','0','0','0','0',
-        'P','P','P','P','P','P','P','P',
-        'R','N','B','Q','K','B','N','R',
-        'w','K','Q','k','q',
-        '-', '-'
-      }
-
-  # Previous FEN position as array (for move validation)
-  - id: fen_position_previous
-    type: std::array<char, 71>
-
-  # Previous FEN as string (for display and validation)
-  - id: fen_position_previous_string
-    type: std::string
-    initial_value: '""'
-
-  # Current FEN as string (for display and validation)
-  - id: fen_position_current_string
-    type: std::string
-    initial_value: '""'
-
-  # Current FEN position as array
-  - id: fen_position_current
-    type: std::array<char, 71>
-
-  # Positions from this game, including the initial position
   - id: fen_position_history
     type: std::vector<std::string>
 
-  # Index for en passant target square in FEN (-1 if not set)
-  - id: fen_enpassant_index
-    type: int
-    initial_value: '-1'
-
-  # Initial raw board position (piece presence, not FEN)
-  - id: raw_position_init
-    type: std::array<int, 64>
-    initial_value: |-
-      {
-        -1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,
-        0,0,0,0,0,0,0,0,
-        0,0,0,0,0,0,0,0,
-        0,0,0,0,0,0,0,0,
-        0,0,0,0,0,0,0,0,
-        1,1,1,1,1,1,1,1,
-        1,1,1,1,1,1,1,1
-      }
-
-  # Previous raw board position (for move validation)
-  - id: raw_position_previous
-    type: std::array<int, 64>
-
-  # Last valid raw board position (for move correction)
-  - id: raw_position_last_valid
-    type: std::array<int, 64>
-
-  # Current raw board position (piece presence)
+  # Current occupancy reported by the Hall sensors.
   - id: raw_position_current
-    type: std::array<int, 64>
-
-  # Differences between current and previous raw positions (for move detection)
-  - id: raw_position_differences
     type: std::array<int, 64>
 
   # Current voltage readings from all hall sensors
@@ -432,16 +364,6 @@ globals:
     type: std::string
     initial_value: '""'
 
-  # Flag: was the last move valid?
-  - id: valid_move
-    type: bool
-    initial_value: 'false'
-
-  # Flag: is it white's turn to move?
-  - id: white_to_move
-    type: bool
-    initial_value: 'true'
-
   # Flag: is a game currently running?
   - id: game_running
     type: bool
@@ -455,16 +377,6 @@ globals:
 
   # Flag: should the current move be stored?
   - id: move_to_store_flag
-    type: bool
-    initial_value: 'false'
-
-  # Flag: did the board position change?
-  - id: changed_position
-    type: bool
-    initial_value: 'false'
-
-  # Flag: did the last valid position change?
-  - id: changed_last_valid_position
     type: bool
     initial_value: 'false'
 
@@ -498,32 +410,8 @@ globals:
     type: std::string
     initial_value: '""'
 
-  # The piece that was moved in the last move (FEN char)
-  - id: moved_piece
-    type: char
-    initial_value: "'0'"
-
-  # The piece that was on the target square (FEN char)
-  - id: target_piece
-    type: char
-    initial_value: "'0'"
-
   # State of the initial position (0 = none, 1 = black, 2 = white, 3 = both set)
   - id: initial_position_state
-    type: int
-    initial_value: '0'
-
-  # Halfmove counter (for FEN and move validation)
-  - id: halfmove_counter
-    type: int
-    initial_value: '0'
-
-  - id: fen_fullmove_number
-    type: int
-    initial_value: '1'
-
-  # Consecutive halfmoves without a pawn move or capture (for FEN)
-  - id: halfmove_or_capture_counter
     type: int
     initial_value: '0'
 
@@ -532,33 +420,8 @@ globals:
     type: std::string
     initial_value: '""'
 
-  # Additional PGN info for last move (e.g. check "+", mate "#")
-  - id: last_move_pgn_additional
-    type: std::string
-    initial_value: '""'
-
   # Result of the game ("1-0", "0-1", "1/2-1/2", etc.)
   - id: game_result
-    type: std::string
-    initial_value: '""'
-
-  # Index of the square the current move is from (-1 if not set)
-  - id: current_move_from
-    type: int
-    initial_value: '0'
-
-  # Index of the square the current move is to (-1 if not set)
-  - id: current_move_to
-    type: int
-    initial_value: '0'
-
-  # Type of the current move ("MOVE", "TAKE", "CASTLING_SHORT", etc.)
-  - id: current_move_type
-    type: std::string
-    initial_value: '""'
-
-  # Current move in UCI notation (e.g. "e2e4")
-  - id: current_move_uci
     type: std::string
     initial_value: '""'
 
@@ -595,16 +458,6 @@ globals:
     type: std::string
   - id: oled_temporary_black
     type: std::string
-
-  # Number of white queens on the board (for promotion tracking)
-  - id: n_queens_white
-    type: int
-    initial_value: '1'
-
-  # Number of black queens on the board (for promotion tracking)
-  - id: n_queens_black
-    type: int
-    initial_value: '1'
 
   # Default piece to promote pawns to ("Q", "R", "B", "N")
   - id: default_pawn_promotion_to
@@ -674,36 +527,6 @@ globals:
     type: int
     initial_value: '2'
 
-  # Sum of differences between current and previous positions (for move detection)
-  - id: differences_sum
-    type: int
-    initial_value: '0'
-
-  # Sum of absolute differences between current and previous positions
-  - id: differences_sum_abs
-    type: int
-    initial_value: '0'
-
-  # Number of changed squares between current and previous positions
-  - id: differences_n_changes
-    type: int
-    initial_value: '0'
-
-  # Number of pieces difference between previous and current positions
-  - id: differences_n_pieces
-    type: int
-    initial_value: '0'
-
-  # Number of black pieces difference
-  - id: differences_n_black_pieces
-    type: int
-    initial_value: '0'
-
-  # Number of white pieces difference
-  - id: differences_n_white_pieces
-    type: int
-    initial_value: '0'
-
   # Debug mode flag (enables extra logging and sensors)
   - id: debug_mode
     type: bool
@@ -734,11 +557,6 @@ globals:
   - id: median_array_index
     type: int
     initial_value: '0'
-
-  # Counter for invalid moves (for correction logic)
-  - id: invalid_move_counter
-    type: int
-    initial_value: '-1'
 
   # Is move validator enabled?
   - id: validator_enabled
@@ -1062,7 +880,7 @@ graphical_display_menu:
                     warning = "No Lichess connection";
                   } else if (id(lichess_challenge_id).length() != 8 || id(lichess_challenge_outgoing)) {
                     warning = "No incoming challenge";
-                  } else if (id(raw_position_current) != id(raw_position_init) || id(lichess_game_running)) {
+                  } else if (!chessboard_logic::matches_board(chessboard_logic::starting_position(), id(raw_position_current)) || id(lichess_game_running)) {
                     warning = "Set initial position";
                   }
                   if (warning) {
@@ -1558,8 +1376,7 @@ binary_sensor:
                         id(game_paused) = true;
                         id(game_running) = false;
                         id(move_to_store_flag) = false;
-                        id(reset_validator_flags).execute();
-                        id(raw_position_last_valid) = id(raw_position_previous);
+                        id(clear_staged_move).execute();
                       }
                     }
                     // read hall sensors
@@ -1596,7 +1413,7 @@ select:
     on_value:
       then:
         - lambda: |-
-            if (!id(game_running) && !id(game_paused) && !id(game_finished) && id(halfmove_counter) == 0) {
+            if (!id(game_running) && !id(game_paused) && !id(game_finished) && !chessboard_logic::has_played_moves(chessboard_logic::game_position().committed)) {
               if (x == "Blitz (3+0)") {
                 // Set time control to Blitz (3+0)
                 id(time_control_duration) = 180;
@@ -2108,7 +1925,7 @@ text_sensor:
       sorting_group_id: sorting_group_pgn
       sorting_weight: 12
     lambda: |-
-      return id(fen_position_previous_string);
+      return std::string(chess_validator::to_fen_string(&chessboard_logic::game_position().committed));
 
   - platform: template
     name: "Timer (white)"
@@ -2132,17 +1949,15 @@ text_sensor:
     id: last_move_pgn_sensor
     name: "PGN Move"
     lambda: |-
-      std::string pgn_move = id(last_move_pgn);
-      if (pgn_move.length() > 0 ) {
-        int fullmove = (int)(id(halfmove_counter) / 2.) + 1;
-        if (id(halfmove_counter) % 2 == 0) {
-            pgn_move += " ...";
-        } else {
-          pgn_move = "... " + pgn_move;
-        }
-        pgn_move = std::to_string(fullmove) + ". " + pgn_move;
-      }
-      return pgn_move;
+      const auto &position = chessboard_logic::game_position().committed;
+      const auto &staged = chessboard_logic::game_position().preview;
+      const bool preview = !id(lichess_game_running) && staged.has_value();
+      const auto &pgn = preview ? staged->pgn : id(last_move_pgn);
+      if (pgn.empty()) return std::string{};
+      const bool white = chessboard_logic::white_to_move(position);
+      const bool white_moved = preview ? white : !white;
+      const int fullmove = position.move_counter - (!preview && white ? 1 : 0);
+      return std::to_string(fullmove) + ". " + (white_moved ? pgn + " ..." : "... " + pgn);
     update_interval: never
     web_server:
       sorting_group_id: sorting_group_pgn
@@ -2372,35 +2187,27 @@ script:
           tic = millis();
           // transform voltage to position flags (-1, 0, 1)
           id(update_raw_position_current).execute();
+          const auto &observed = id(raw_position_current);
+          const auto &game = chessboard_logic::game_position();
           if (id(lichess_restore_before_retry)) {
-            if (id(raw_position_current) == id(raw_position_previous)) {
+            if (chessboard_logic::matches_board(game.committed, observed)) {
               id(lichess_restore_before_retry) = false;
               id(lichess_show_next_move).execute(true);
             }
             return;
           }
-          // check, if we have new position in comparison to the previous
-          id(compare_raw_position).execute();
-          // if any changes in position
-          if (id(changed_position) || id(move_to_store_flag)) {
-            // check, if we have new position in comparison to the last valid
-            id(compare_last_valid_position).execute();
-            // we check changed positions only
-            if (id(changed_last_valid_position)) {
-              // calculate differences in position, to be able to calculate the move
-              id(calculate_position_differences).execute();
-              // transform position - differences to a move (coordinate from - to)
-              id(move_validator).execute(); // update from, to, uci, valid_flag, new_fen
-              // update led's valid / non valid move
-              id(led_update_valid_move).execute();
-              // we check, if we should store the move (i.e. button pressed, or lichess-move is applied)
-            }
-            id(store_move).execute(id(game_result));
-          } else {
-            // reset flags
-            id(reset_validator_flags).execute();
-            // same position, turn on blue
+          if (chessboard_logic::matches_board(game.committed, observed)) {
+            id(move_to_store_flag) = false;
+            id(clear_staged_move).execute();
             id(led_update_color_to_move).execute();
+          } else {
+            const auto &preview = game.preview;
+            if (!preview || !chessboard_logic::matches_board(preview->position, observed)) {
+              id(move_to_store_flag) = false;
+              id(move_validator).execute();
+              id(led_update_valid_move).execute();
+            }
+            id(store_move).execute();
           }
           // reset display messages, if any
           id(clear_display_messages).execute();
@@ -2415,11 +2222,11 @@ script:
           // only during the gave
           if (id(game_running)) {
             // if our turn, we store the move and let opponent play
-            if (!id(white_to_move) && id(valid_move)) {
+            if (!chessboard_logic::white_to_move(chessboard_logic::game_position().committed) && chessboard_logic::game_position().preview) {
                 id(move_to_store_flag) = true;
             }
           } else if (!id(game_paused) && !id(game_finished) && !id(lichess_game_running) &&
-                     id(halfmove_counter) == 0 && id(raw_position_current) == id(raw_position_init)) {
+                     !chessboard_logic::has_played_moves(chessboard_logic::game_position().committed) && chessboard_logic::matches_board(chessboard_logic::starting_position(), id(raw_position_current))) {
             id(game_running) = true;
             id(clock_updated_at) = millis();
             id(led_update_color_to_move).execute();
@@ -2435,11 +2242,11 @@ script:
             // only during the gave
             if (id(game_running)){
               // if our turn, we store the move and let opponent play
-              if (id(white_to_move) && id(valid_move)) {
+              if (chessboard_logic::white_to_move(chessboard_logic::game_position().committed) && chessboard_logic::game_position().preview) {
                 id(move_to_store_flag) = true;
               }
             } else if (!id(game_paused) && !id(game_finished) && !id(lichess_game_running) &&
-                       id(halfmove_counter) == 0 && id(raw_position_current) == id(raw_position_init)) {
+                       !chessboard_logic::has_played_moves(chessboard_logic::game_position().committed) && chessboard_logic::matches_board(chessboard_logic::starting_position(), id(raw_position_current))) {
                 id(game_running) = true;
                 id(clock_updated_at) = millis();
                 // update LEDs
@@ -2448,93 +2255,17 @@ script:
                 id(oled_show_page_clock).execute();
             }
 
-  # Script: take_back — helper routine used by the main state machine / UI
-  - id: take_back
-    then:
-      - lambda: |-
-          // one take back only
-          if (id(pgn_history) != "") {
-
-            // if promotion to queen, we have to reduce the number of queens
-            if (id(last_move_pgn).find("=Q") != std::string::npos) {
-              if (id(white_to_move) && id(n_queens_white) > 1 ) {
-                id(n_queens_white) -= 1;
-              } else  if (!id(white_to_move) && id(n_queens_black) > 1) {
-                  id(n_queens_black) -= 1;
-              }
-            }
-
-            // toggle who to move
-            id(white_to_move) = !id(white_to_move);
-
-            // replace last fen by take back
-            id(fen_position_current) = id(fen_position_previous);
-
-            // replace last position by take back
-            std::memcpy(id(raw_position_current).data(), id(raw_position_previous).data(), sizeof(int)*64);
-
-
-            // counter back
-            id(halfmove_counter) -= 1;
-
-            // pgn history
-            int previous_length = id(pgn_history).length();
-
-            // update led
-            id(led_update_color_to_move).execute();
-
-            // update pgn sensors
-            id(pgn_history_1).update();
-            // update furhter sensors (take previous length)
-            if ( previous_length > 255) {
-              id(pgn_history_2).update();
-            }
-            if ( previous_length > 510) {
-              id(pgn_history_3).update();
-            }
-            if ( previous_length > 765) {
-              id(pgn_history_4).update();
-            }
-            if ( previous_length > 1020) {
-              id(pgn_history_5).update();
-            }
-            if ( previous_length > 1275) {
-              id(pgn_history_6).update();
-            }
-            if ( previous_length > 1530) {
-              id(pgn_history_7).update();
-            }
-            if ( previous_length > 1785) {
-              id(pgn_history_8).update();
-            }
-            if ( previous_length > 2040) {
-              id(pgn_history_9).update();
-            }
-
-            // update further sensors
-            id(update_chess_board).execute();
-            id(last_move_pgn_sensor).update();
-            // update fen string
-            id(fen_array_to_string).execute();
-          }
-
   # Script: update_chess_board — helper routine used by the main state machine / UI
   - id: update_chess_board
     mode: queued
     then:
       - lambda: |-
-            //  init some variables
-            const std::string border_line = "---------------------------------------------------------------";
-            int line_counter = 0;
+            const auto &preview = chessboard_logic::game_position().preview;
+            const auto &position = preview && !id(lichess_game_running) ? preview->position : chessboard_logic::game_position().committed;
             std::string line_representation = "|";
 
-            // iterate over current fen raw position
-            for (int i=0; i<64; i++) {
-              // extend current line
-              char curr_fen_char = 'x';
-              if (id(fen_position_current)[i] != '\0'){
-                curr_fen_char = id(fen_position_current)[i];
-              }
+            for (int i = 0; i < 64; ++i) {
+              const char curr_fen_char = chess_validator::piece_symbol(position.map[i]);
               line_representation += id(chess_symbols)[curr_fen_char] + "|";
 
               if ((i + 1) % 8 == 0) { // store line
@@ -2589,7 +2320,7 @@ script:
           if (!id(game_running) && !id(lichess_game_running)) return;
           const bool online = id(lichess_game_running);
           if (online && (!id(lichess_snapshot_ready) || id(lichess_server_moves).size() < 2)) return;
-          const bool white_clock = online ? id(lichess_server_moves).size() % 2 == 0 : id(white_to_move);
+          const bool white_clock = online ? id(lichess_server_moves).size() % 2 == 0 : chessboard_logic::white_to_move(chessboard_logic::game_position().committed);
           auto &remaining = white_clock ? id(clock_white_ms) : id(clock_black_ms);
           chessboard_logic::debit_clock(millis(), id(clock_updated_at), remaining);
           if (!online && remaining == 0) {
@@ -2603,7 +2334,7 @@ script:
       - script.wait: create_full_pgn
       - if:
           condition:
-            - lambda: 'return id(halfmove_counter) > 0;'
+            - lambda: 'return chessboard_logic::has_played_moves(chessboard_logic::game_position().committed);'
           then:
             - script.execute: telegram_pgn_chessboard_a
             - script.wait: telegram_pgn_chessboard_a
@@ -2671,7 +2402,7 @@ script:
   - id: post_game_operation
     then:
       - lambda: |-
-          if (id(halfmove_counter) > 0 && !id(lichess_game_running)) {
+          if (chessboard_logic::has_played_moves(chessboard_logic::game_position().committed) && !id(lichess_game_running)) {
               id(send_telegram_message).execute();
           }
 
@@ -2685,7 +2416,7 @@ script:
           int initial_position_current = 0b11; // 3
           // check black
           for (int i = 0; i < 16; i++) {
-            if (id(raw_position_current)[i]  != id(raw_position_init)[i])
+            if (id(raw_position_current)[i]  != chessboard_logic::occupied_color(chessboard_logic::starting_position().map[i]))
             {
               initial_position_current = 0b10; // 2
               break;
@@ -2694,7 +2425,7 @@ script:
           // here 2 or 3
           // check white
           for (int i = 48; i < 64; i++) {
-            if (id(raw_position_current)[i]  != id(raw_position_init)[i])
+            if (id(raw_position_current)[i]  != chessboard_logic::occupied_color(chessboard_logic::starting_position().map[i]))
             {
               initial_position_current &= 0b01; // 0 or 1
               break;
@@ -2702,7 +2433,7 @@ script:
           }
 
           // Both back ranks can be correct while the middle of the board is still occupied.
-          if (initial_position_current == 3 && id(raw_position_current) != id(raw_position_init))
+          if (initial_position_current == 3 && !chessboard_logic::matches_board(chessboard_logic::starting_position(), id(raw_position_current)))
             initial_position_current = 0;
           id(initial_position_state) = initial_position_current;
 
@@ -2758,7 +2489,7 @@ script:
       - delay: 2s
       - lambda: |-
           if (!id(game_running) && !id(game_paused) && !id(lichess_game_running) &&
-              id(raw_position_current) == id(raw_position_init)) {
+              chessboard_logic::matches_board(chessboard_logic::starting_position(), id(raw_position_current))) {
             id(reset_current_game_values).execute();
             id(reset_display_message).execute();
             id(lichess_arena_join_by_id).execute();
@@ -2769,10 +2500,8 @@ script:
     then:
       - lambda: |-
           id(led_all_turn_off).execute();
-          id(reset_fen_position).execute();
-          id(reset_raw_position).execute();
+          id(reset_board_position).execute();
           id(reset_pgn_values).execute();
-          id(white_to_move) = true;
           id(game_running) = false;
           id(game_paused) = false;
           id(game_finished) = false;
@@ -2787,8 +2516,6 @@ script:
           id(lichess_challenge_id).clear();
           id(lichess_challenge_outgoing) = false;
           id(move_to_store_flag) = false;
-          id(halfmove_counter) = 0;
-          id(halfmove_or_capture_counter) = 0;
           id(last_move_white) = "";
           id(last_move_black) = "";
           id(sync_time_control).execute();
@@ -2796,9 +2523,6 @@ script:
           id(clock_white_ms) = id(time_control_duration) * 1000U;
           id(timer_black).update();
           id(timer_white).update();
-          id(n_queens_white) = 1;
-          id(n_queens_black) = 1;
-          id(invalid_move_counter) = -1;
           id(update_lichess_token).execute(false);
           id(lichess_game_id).publish_state(std::string("idle"));
           id(current_move_uci_lichess).clear();
@@ -2817,17 +2541,17 @@ script:
       - component.update: oled_white
       - component.update: oled_black
 
-  # Script: update_pgn_history — helper routine used by the main state machine / UI
+  # Script: update_pgn_history — publish the committed move
   - id: update_pgn_history
-    mode: queued
+    parameters:
+      white_moved: bool
+      fullmove: int
     then:
       - lambda: |-
-          // add current pgn to history
-          if (id(white_to_move)) { // white
-            std::string fullmove = std::to_string((int)(id(halfmove_counter) / 2.) + 1);
-            id(pgn_history) = id(pgn_history) + fullmove + ". " + id(last_move_pgn);
-          } else { // black
-            id(pgn_history) = id(pgn_history) + " " + id(last_move_pgn) + "\n";
+          if (white_moved) {
+            id(pgn_history) += std::to_string(fullmove) + ". " + id(last_move_pgn);
+          } else {
+            id(pgn_history) += " " + id(last_move_pgn) + "\n";
           }
 
           // allways update first pgn
@@ -2864,7 +2588,6 @@ script:
     then:
       - lambda: |-
           id(last_move_pgn) = "";
-          id(last_move_pgn_additional) = "";
           id(pgn_history) = "";
           id(full_pgn) = "";
           id(pgn_history_1).update();
@@ -2879,26 +2602,14 @@ script:
 
           id(last_move_pgn_sensor).update();
 
-  # Script: reset_fen_position — helper routine used by the main state machine / UI
-  - id: reset_fen_position
+  - id: reset_board_position
     then:
       - lambda: |-
-          id(fen_position_current) = id(fen_position_init);
-          id(fen_position_previous) = id(fen_position_init);
-          id(fen_position_previous_string) = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
-          id(fen_position_current_string).clear();
-          id(fen_position_history) = {chessboard_logic::repetition_key(id(fen_position_previous_string))};
-          id(halfmove_or_capture_counter) = 0;
-          id(fen_fullmove_number) = 1;
+          chessboard_logic::game_position().preview.reset();
+          chessboard_logic::game_position().committed = chessboard_logic::starting_position();
+          id(fen_position_history) = {chessboard_logic::repetition_key(chessboard_logic::game_position().committed)};
           id(update_chess_board).execute();
           id(fen_position_previous_string_sensor).update();
-
-  # Script: reset_raw_position — helper routine used by the main state machine / UI
-  - id: reset_raw_position
-    then:
-      - lambda: |-
-          std::memcpy(id(raw_position_previous).data(), id(raw_position_init).data(), sizeof(int)*64);
-          std::memcpy(id(raw_position_last_valid).data(), id(raw_position_init).data(), sizeof(int)*64);
 
   # Script: inform_game_over — helper routine used by the main state machine / UI
   - id: inform_game_over
@@ -2915,6 +2626,7 @@ script:
           id(initial_position_state) = 0;
           id(game_result) = result;
           id(move_to_store_flag) = false;
+          id(clear_staged_move).execute();
           id(oled_show_page_temporary_message).stop();
           id(oled_temporary_white).clear();
           id(oled_temporary_black).clear();
@@ -2991,15 +2703,13 @@ script:
           }
           call.perform();
 
-  # Script: store_move — helper routine used by the main state machine / UI
   - id: store_move
-    parameters:
-      result: string
     then:
       - lambda: |-
           if (!id(move_to_store_flag)) return;
           id(move_to_store_flag) = false;
-          if (!id(valid_move) || !id(game_running) || id(game_finished)) return;
+          auto &preview = chessboard_logic::game_position().preview;
+          if (!preview || !id(game_running) || id(game_finished)) return;
 
           const bool online = id(lichess_game_running);
           if (online) {
@@ -3010,62 +2720,47 @@ script:
               return;
             }
             if (played > id(lichess_server_moves).size() ||
-                id(lichess_server_moves)[played] != id(current_move_uci)) return;
+                id(lichess_server_moves)[played] != preview->uci) return;
           } else {
             id(settle_clock).execute();
             if (id(game_finished)) return;
           }
 
-          const int old_halfmoves = id(halfmove_or_capture_counter);
-          const int old_fullmove = id(fen_fullmove_number);
-          id(update_fen_additional_fields).execute();
-          id(fen_array_to_string).execute();
-          if (id(fen_position_current_string).empty()) {
-            id(halfmove_or_capture_counter) = old_halfmoves;
-            id(fen_fullmove_number) = old_fullmove;
-            id(reset_validator_flags).execute();
-            id(raw_position_last_valid) = id(raw_position_previous);
-            return;
-          }
-
-          id(led_all_turn_off).execute();
-          id(raw_position_previous) = id(raw_position_last_valid);
-          id(fen_position_previous) = id(fen_position_current);
-          id(fen_position_previous_string) = id(fen_position_current_string);
-          id(fen_position_previous_string_sensor).update();
-          id(update_chess_board).execute();
-          id(update_pgn_history).execute();
-          id(last_move_pgn_sensor).update();
-          id(update_number_of_queens).execute();
-
-          if (id(white_to_move)) id(last_move_white) = id(current_move_uci);
-          else id(last_move_black) = id(current_move_uci);
+          auto &position = chessboard_logic::game_position().committed;
+          const bool white_moved = chessboard_logic::white_to_move(position);
+          const int fullmove = position.move_counter;
+          auto &last_move = white_moved ? id(last_move_white) : id(last_move_black);
+          last_move = preview->uci;
+          id(last_move_pgn) = preview->pgn;
+          const char *result = preview->result;
+          position = preview->position;
+          preview.reset();
 
           if (online) {
-            id(lichess_played_moves).push_back(id(current_move_uci));
+            id(lichess_played_moves).push_back(last_move);
           } else {
             auto &history = id(fen_position_history);
-            if (id(halfmove_or_capture_counter) == 0) history.clear();
-            history.push_back(chessboard_logic::repetition_key(id(fen_position_previous_string)));
-            if (result.empty() && std::count(history.begin(), history.end(), history.back()) >= 5) {
+            if (position.half_move_clock == 0) history.clear();
+            history.push_back(chessboard_logic::repetition_key(position));
+            if (result[0] == '\0' && std::count(history.begin(), history.end(), history.back()) >= 5) {
               result = "1/2-1/2";
             }
           }
 
-          const bool finished = !online && !result.empty();
-          // Increments belong to the side that just played, before handing over the clock.
-          if (!online && !finished) {
-            auto &clock = id(white_to_move) ? id(clock_white_ms) : id(clock_black_ms);
+          id(led_all_turn_off).execute();
+          id(fen_position_previous_string_sensor).update();
+          id(update_chess_board).execute();
+          id(update_pgn_history).execute(white_moved, fullmove);
+          id(last_move_pgn_sensor).update();
+
+          if (!online) {
+            if (result[0] != '\0') {
+              id(inform_game_over).execute(result, "");
+              return;
+            }
+            auto &clock = white_moved ? id(clock_white_ms) : id(clock_black_ms);
             clock += id(time_control_increment) * 1000U;
             id(clock_updated_at) = millis();
-          }
-          id(white_to_move) = !id(white_to_move);
-          ++id(halfmove_counter);
-          id(reset_validator_flags).execute();
-
-          if (finished) {
-            id(inform_game_over).execute(result, "");
-            return;
           }
           id(timer_white).update();
           id(timer_black).update();
@@ -3086,361 +2781,61 @@ script:
                 "{\"n_lines\": 1, \"line_0\": \"No repetition draw\"}", "both", 1500);
           }
 
-  # Script: update_number_of_queens — helper routine used by the main state machine / UI
-  - id: update_number_of_queens
+  - id: clear_staged_move
     then:
       - lambda: |-
-          if (id(last_move_pgn).find("=Q") != std::string::npos){
-            // encrease number of queens
-            if (id(white_to_move)) {
-              id(n_queens_white) += 1;
-            } else {
-              id(n_queens_black) += 1;
-            }
-          }
-          // decrease number of queens
-          if (id(current_move_type) == "TAKE" && id(current_move_to) > -1 ) {
-            char fen_name_to = id(target_piece);
-            if (fen_name_to == 'q') {
-              id(n_queens_black) -= 1;
-            }
-            if (fen_name_to == 'Q') {
-              id(n_queens_white) -= 1;
-            }
+          auto &preview = chessboard_logic::game_position().preview;
+          const bool had_preview = preview.has_value() && !id(lichess_game_running);
+          preview.reset();
+          if (had_preview) {
+            id(update_chess_board).execute();
+            id(last_move_pgn_sensor).update();
           }
 
-  # Script: update_uci_notation — helper routine used by the main state machine / UI
-  - id: update_uci_notation
-    then:
-      - lambda: |-
-          const int from = id(current_move_from);
-          const int to = id(current_move_to);
-          if (from < 0 || from >= 64 || to < 0 || to >= 64) return;
-          std::string move = id(chess_field_names)[from] + id(chess_field_names)[to];
-
-          const char piece = id(fen_position_previous)[from];
-          if ((piece == 'P' && to < 8) || (piece == 'p' && to >= 56)) {
-            const auto &expected = id(current_move_uci_lichess);
-            if (id(lichess_game_running) && expected.size() == 5 && expected.compare(0, 4, move) == 0) {
-              move += expected[4];
-            } else {
-              move += static_cast<char>(std::tolower(id(default_pawn_promotion_to).front()));
-            }
-          }
-          id(current_move_uci) = move;
-
-  # Script: fen_array_to_string — helper routine used by the main state machine / UI
-  - id: fen_array_to_string
-    mode: queued
-    then:
-      - lambda: |-
-            // transform array to fen-string
-            std::string raw_fen;
-            int emptyCount = 0;
-            for (int row = 0; row < 8; ++row) {
-                for (int col = 0; col < 8; ++col) {
-                    char piece = id(fen_position_current)[row * 8 + col];
-                    if (piece == '0') {
-                        ++emptyCount;
-                    } else {
-                        if (emptyCount > 0) {
-                            raw_fen += std::to_string(emptyCount);
-                            emptyCount = 0;
-                        }
-                      raw_fen += piece;
-                    }
-                }
-                if (emptyCount > 0) {
-                    raw_fen += std::to_string(emptyCount);
-                    emptyCount = 0;
-                }
-                if (row < 7) raw_fen += "/";
-            }
-
-            // color to move
-            raw_fen += " ";
-            raw_fen += id(fen_position_current)[64];
-
-            // castling rights
-            std::string castling_part = "";
-            for (int i=65; i<69; i++){
-              if (id(fen_position_current)[i] != '-'){
-                castling_part += id(fen_position_current)[i];
-              }
-            }
-            if (castling_part.length() > 0) {
-              raw_fen += " " +  castling_part;
-            }
-            else {
-              raw_fen += " -";
-            }
-
-            // en passant (idx 69 and 70)
-            raw_fen += " ";
-            if (id(fen_position_current)[69] == '-') {
-              raw_fen += "-";
-            } else {
-              // add en-passant field
-              raw_fen += id(fen_position_current)[69];
-              raw_fen += id(fen_position_current)[70];
-            }
-
-
-            raw_fen += " " + std::to_string(id(halfmove_or_capture_counter));
-            raw_fen += " " + std::to_string(id(fen_fullmove_number));
-
-            // let us check the fen
-            chess_validator::TableState table_state;
-            if (chess_validator::get_table_state( raw_fen.c_str() , &table_state )) {
-              // we have valid FEN
-              id(fen_position_current_string) = raw_fen;
-            } else {
-              // reset current fen string
-              id(fen_position_current_string) = "";
-            }
-
-
-  # Script: check_chess_rules — helper routine used by the main state machine / UI
-  - id: check_chess_rules
-    mode: queued
-    then:
-      - lambda: |-
-          // define flag
-          bool valid_check = false;
-
-          if (id(validator_enabled)) {
-
-            std::string previous_fen = id(fen_position_previous_string);
-            std::string new_uci = id(current_move_uci);
-
-            chess_validator::TableState table_state;
-            bool valid_fen = chess_validator::get_table_state( previous_fen.c_str() , &table_state );
-            if (valid_fen && (new_uci.length() == 4 || new_uci.length() == 5)) {
-
-              chess_validator::INVALID_REASON invalid = chess_validator::is_move_invalid( &table_state , new_uci.c_str() );
-              if( invalid ){
-                  // we have to reset store flag, if since we pressed the button, the position become invalid
-                  id(move_to_store_flag) = false;
-                  std::string fen_string = ", FEN = " + id(fen_position_previous_string) + ", MOVE: " + new_uci;
-                  std::string invalid_reason = "";
-                  switch (invalid) {
-                      case chess_validator::VALID:
-                          break;
-                      case chess_validator::INVALID_FEN_STRING:
-                          ESP_LOGW("Validator", "Invalid move... reason: INVALID_FEN_STRING %s",  fen_string.c_str() );
-                          invalid_reason = "INVALID_FEN_STRING";
-                          break;
-                      case chess_validator::NOT_PLAYER_TURN:
-                          ESP_LOGW("Validator", "Invalid move... reason: NOT_PLAYER_TURN %s",  fen_string.c_str() );
-                          invalid_reason = "NOT_PLAYER_TURN";
-                          break;
-                      case chess_validator::NO_UNIT:
-                          ESP_LOGW("Validator", "Invalid move... reason: NO_UNIT %s",  fen_string.c_str() );
-                          break;
-                      case chess_validator::SAME_PLACE:
-                          ESP_LOGW("Validator", "Invalid move... reason: SAME_PLACE %s",  fen_string.c_str() );
-                          break;
-                      case chess_validator::CAPTURING_SAME_COLOR:
-                          ESP_LOGW("Validator", "Invalid move... reason: CAPTURING_SAME_COLOR %s",  fen_string.c_str() );
-                          invalid_reason = "CAPTURING_SAME_COLOR";
-                          break;
-                      case chess_validator::INVALID_UNIT_MOVE:
-                          ESP_LOGW("Validator", "Invalid move... reason: INVALID_UNIT_MOVE %s",  fen_string.c_str() );
-                          invalid_reason = "INVALID_UNIT_MOVE";
-                          break;
-                      case chess_validator::KING_IN_CHECK:
-                          ESP_LOGW("Validator", "Invalid move... reason: KING_IN_CHECK %s",  fen_string.c_str() );
-                          invalid_reason = "KING_IN_CHECK";
-                          break;
-                  }
-                  if (invalid_reason != "") {
-                    if (id(white_to_move)) {
-                      id(display_message_white) = "{\"n_lines\": 2, \"line_0\": \"WARNING\", \"line_1\": \"" + invalid_reason + "\"}";
-                      id(oled_white_acitve_page) = 2;
-                    } else {
-                      id(display_message_black) = "{\"n_lines\": 2, \"line_0\": \"WARNING\", \"line_1\": \"" + invalid_reason + "\"}";
-                      id(oled_black_acitve_page) = 2;
-                    }
-                  }
-
-              } else {
-
-                  // reset flags, if valid move and no check / mate
-                  id(game_result) = "";
-                  id(last_move_pgn_additional) = "";
-
-                  // apply current move and check if any checks, mates, draws (we use here UCI due to missing promotion parameter)
-                  chess_validator::TableState new_table_state = chess_validator::apply_move( &table_state , new_uci.c_str() );
-
-                  // king in check ?
-                  if (chess_validator::is_king_in_check(&new_table_state, new_table_state.next_color_to_play)) {
-                      id(last_move_pgn_additional) = "+";
-                  }
-                  // kind in mate?
-                  if (chess_validator::is_check_mate(&new_table_state))
-                  {
-                      id(last_move_pgn_additional) = "#";
-                      if (new_table_state.next_color_to_play == chess_validator::SQUARE::COLOR_BLACK ) {
-                        id(game_result) = "1-0";
-                      } else {
-                        id(game_result) = "0-1";
-                      }
-                  } else if (chess_validator::get_draw_reason(&new_table_state) != chess_validator::DRAW_REASON::NO_DRAW) {
-                    id(game_result) = "1/2-1/2";
-                  }
-                  valid_check = true;
-              }
-            }
-          } else {
-            // reset flags, if valid move and no check / mate
-            id(game_result) = "";
-            id(last_move_pgn_additional) = "";
-            valid_check = true;
-          }
-
-          // reset flag if not valid
-          id(valid_move) = valid_check;
-
-  # Script: calculate_position_differences — helper routine used by the main state machine / UI
-  - id: calculate_position_differences
-    then:
-      - lambda: |-
-          if (!id(move_to_store_flag) || id(changed_last_valid_position)) {
-            // loop over all 64 current and last positions and store differences to global variable
-            int s = (id(white_to_move))? 1 : -1;
-            for (int value = 0; value < 64; value++) {
-              id(raw_position_differences)[value] = (id(raw_position_current)[value] - id(raw_position_previous)[value])*s;
-            }
-
-            int sum = 0; // holds the sum of all differences
-            int sum_abs = 0; // holds the sum of all abs differences
-            int n_changes = 0; // holds the number of changed fields
-            int n_pieces_previous = 0; // holds number of pieces last
-            int n_black_pieces_previous = 0;
-            int n_white_pieces_previous = 0;
-            int n_pieces_current = 0; // holds number of pieces current
-            int n_black_pieces_current = 0;
-            int n_white_pieces_current = 0;
-
-            for (int value = 0; value < 64; value++) {
-              sum += id(raw_position_differences)[value];
-              int cur_pos_abs = abs(id(raw_position_differences)[value]);
-              sum_abs += cur_pos_abs;
-              n_changes += (int)((cur_pos_abs > 0) ? 1 : 0);
-              // calculate n pieces last
-              if (id(raw_position_previous)[value] < 0 ) {
-                n_pieces_previous += 1;
-                n_black_pieces_previous += 1;
-              } else if (id(raw_position_previous)[value] > 0 ) {
-                n_pieces_previous += 1;
-                n_white_pieces_previous += 1;
-              }
-              // calculate n pieces current
-              if (id(raw_position_current)[value] < 0) {
-                n_pieces_current += 1;
-                n_black_pieces_current += 1;
-              } else if (id(raw_position_current)[value] > 0) {
-                n_pieces_current += 1;
-                n_white_pieces_current += 1;
-              }
-            }
-
-            id(differences_n_pieces) = n_pieces_previous - n_pieces_current;
-            id(differences_n_white_pieces) = n_white_pieces_previous - n_white_pieces_current;
-            id(differences_n_black_pieces) = n_black_pieces_previous - n_black_pieces_current;
-            id(differences_sum) = sum;
-            id(differences_sum_abs) = sum_abs;
-            id(differences_n_changes) = n_changes;
-          }
-
-  # Script: reset_validator_flags — helper routine used by the main state machine / UI
-  - id: reset_validator_flags
-    then:
-      - lambda: |-
-          // reset flag
-          id(current_move_uci) = "";
-          id(current_move_from) = -1;
-          id(current_move_to) = -1;
-          id(fen_enpassant_index) = -1;
-          // there is no moved piece
-          id(moved_piece) = '0';
-          id(target_piece) = '0';
-          // reset valid move
-          id(valid_move) = false;
-          // reset move type
-          id(current_move_type) = "";
-          // reset add pgn
-          id(last_move_pgn_additional) = "";
-
-          // we have to reset FEN, to allow move correction
-          id(fen_position_current) = id(fen_position_previous);
-
-  # Script: move_validator — helper routine used by the main state machine / UI
   - id: move_validator
-    mode: queued
     then:
       - lambda: |-
-          if (id(game_running) && (!id(move_to_store_flag) || id(changed_last_valid_position))) {
+          if (!id(game_running)) return;
+          const bool online = id(lichess_game_running);
+          const auto &position = chessboard_logic::game_position().committed;
+          const bool white = chessboard_logic::white_to_move(position);
+          const std::string_view expected = online ? id(current_move_uci_lichess) : std::string_view{};
+          if (online && expected.empty() && !id(lichess_opponent_at_board) &&
+              white != id(lichess_is_my_color_white)) return;
 
-            // reset flags
-            id(reset_validator_flags).execute();
-            if (id(lichess_game_running) && id(current_move_uci_lichess).empty() &&
-                !id(lichess_opponent_at_board) && id(white_to_move) != id(lichess_is_my_color_white)) return;
+          auto &preview = chessboard_logic::game_position().preview;
+          const bool had_preview = preview.has_value();
+          const auto &observed = id(raw_position_current);
+          const auto changes = chessboard_logic::compare_board(position, observed);
+          const char promotion = std::tolower(id(default_pawn_promotion_to).front());
+          chess_validator::INVALID_REASON reason;
+          preview = chessboard_logic::prepare_board_move(position, observed, changes,
+              promotion, expected, id(validator_enabled), reason);
 
-            const bool replaying_lichess_move = id(lichess_game_running) &&
-                                                !id(current_move_uci_lichess).empty();
-            // Update from / to indexes
-            if (id(differences_n_pieces) == 0 && id(differences_n_white_pieces) == 0 && id(differences_n_black_pieces) == 0) { // move or castling
-              // MOVE
-              if (id(differences_sum_abs) == 2 && id(differences_sum) == 0 && id(differences_n_changes) == 2 ) {
-                id(validate_move).execute(replaying_lichess_move);
-              } else {
-                // CASTLING
-                if (id(differences_sum_abs) == 4 && id(differences_sum) == 0 && id(differences_n_changes) == 4 ) {
-                  id(validate_castling).execute(replaying_lichess_move);
-                }
-              }
-            } else if (id(differences_n_pieces) == 1 && ((id(differences_n_white_pieces) == 1 && id(differences_n_black_pieces) == 0) || (id(differences_n_white_pieces) == 0 && id(differences_n_black_pieces) == 1))) { // take or enpassant
-              // TAKE
-              if (id(differences_sum_abs) == 3 && id(differences_sum) == 1 && id(differences_n_changes) == 2 ) {
-                id(validate_take).execute(replaying_lichess_move);
-              } else {
-                // EN PASSANT
-                if (id(differences_sum_abs) == 3 && id(differences_sum) == 1 && id(differences_n_changes) == 3 ) {
-                  id(validate_enpassant).execute(replaying_lichess_move);
-                }
-              }
+          if (!preview) {
+            id(move_to_store_flag) = false;
+            const char *warning = nullptr;
+            if (reason == chess_validator::INVALID_UNIT_MOVE) warning = "INVALID_UNIT_MOVE";
+            if (reason == chess_validator::KING_IN_CHECK) warning = "KING_IN_CHECK";
+            if (warning) {
+              ESP_LOGW("Validator", "Invalid move (%s) in %s", warning,
+                       chess_validator::to_fen_string(&position));
+              auto &message = white ? id(display_message_white) : id(display_message_black);
+              auto &page = white ? id(oled_white_acitve_page) : id(oled_black_acitve_page);
+              message = std::string("{\"n_lines\": 2, \"line_0\": \"WARNING\", \"line_1\": \"") + warning + "\"}";
+              page = 2;
             }
+          } else if (!expected.empty()) {
+            // Confirm a server move once its resulting position matches the physical board.
+            id(move_to_store_flag) = true;
+          }
 
-
-            if (id(valid_move)) {
-              // store last valid position
-              std::memcpy(id(raw_position_last_valid).data(), id(raw_position_current).data(), sizeof(int)*64);
-            } else {
-              // reset flags, if valid move and no check / mate
-              id(game_result) = "";
-              id(last_move_pgn_additional) = "";
-              id(invalid_move_counter) += 1;
-              // we have an invalid move ? so, we have to reset last valid, otherwiese we wont get "valid"-flag after correction of the move
-              // example: we make a valid move (that one is stored), then we move an other piece -> invalid, so we move it back (valid position)
-              // but, the flag is not updated and still invalid, since we already checked this position
-              if (id(invalid_move_counter) == 2) {
-                std::memcpy(id(raw_position_last_valid).data(), id(raw_position_init).data(), sizeof(int)*64);
-                id(invalid_move_counter) = -1; // we dont want to reset every iteration
-              }
-
+          if (!online) {
+            if (had_preview || preview) {
+              id(update_chess_board).execute();
+              id(last_move_pgn_sensor).update();
             }
-
-            // Confirm a server move as soon as the physical board matches it.
-            if (replaying_lichess_move && id(valid_move)) {
-              id(move_to_store_flag) = true;
-            }
-
-            // ON SETTING START POSITION?
-            if (!id(lichess_game_running) && id(game_running) && (id(differences_n_pieces) < -2 || id(differences_n_changes) > 6 || id(differences_n_pieces) > 4)) { // added three and more pieces to board or moved more than 3 pieces at once
-              // inform game is aborted
-              id(inform_game_over).execute("*", "Board reset");
-            }
+            if (changes.looks_like_reset()) id(inform_game_over).execute("*", "Board reset");
           }
 
   # Script: clear_display_messages — helper routine used by the main state machine / UI
@@ -3449,498 +2844,12 @@ script:
     then:
       - lambda: |-
           // if we had some messages in a non-lichess game, clear them at valid move
-          if (!id(lichess_game_running) && id(valid_move) && id(game_running)) {
-            if (id(white_to_move) && id(oled_white_acitve_page) == 2) {
+          if (!id(lichess_game_running) && chessboard_logic::game_position().preview && id(game_running)) {
+            if (chessboard_logic::white_to_move(chessboard_logic::game_position().committed) && id(oled_white_acitve_page) == 2) {
               id(oled_white_acitve_page) = 1;
             }
-            if (!id(white_to_move) && id(oled_black_acitve_page) == 2) {
+            if (!chessboard_logic::white_to_move(chessboard_logic::game_position().committed) && id(oled_black_acitve_page) == 2) {
               id(oled_black_acitve_page) = 1;
-            }
-          }
-
-  # Script: validate_move — helper routine used by the main state machine / UI
-  - id: validate_move
-    parameters:
-      replaying_lichess_move: bool
-    then:
-      - lambda: |-
-          int from = -1;
-          int to = -1;
-          // find from index
-          auto it_from = std::find(id(raw_position_differences).begin(), id(raw_position_differences).end(), -1);
-          if (it_from != id(raw_position_differences).end()) {
-              from = std::distance(id(raw_position_differences).begin(), it_from);
-          }
-
-          // find to index
-          auto it_to = std::find(id(raw_position_differences).begin(), id(raw_position_differences).end(), 1);
-          if (it_to != id(raw_position_differences).end()) {
-              to = std::distance(id(raw_position_differences).begin(), it_to);
-          }
-
-          if (from > -1 && to > -1) {
-            // update global variables
-            id(moved_piece) = id(fen_position_previous)[from];
-            id(target_piece) = id(fen_position_previous)[to];
-
-            if (id(moved_piece) != '0'  && id(target_piece) == '0') {
-              // for the case of en passant, we have to exclude taking of "empty square" from "move"
-              // furthermore, we have to wait, till the rook also moved at casteling
-              // otherwise the move will be checked as valid, although the opponent pawn is still on the board
-              bool pawn_move = (id(moved_piece) == 'P' || id(moved_piece) == 'p' );
-              bool king_move = (id(moved_piece) == 'K' || id(moved_piece) == 'k' );
-              bool take_enpassant = pawn_move  && (std::abs(from - to) == 7 || std::abs(from - to) == 9);
-              bool king_castling = king_move && std::abs(from - to) == 2;
-
-              // skip, till the opponent pawn is removed from board and we recognize the "enpassant - move"
-              if (!take_enpassant && !king_castling) {
-
-                id(current_move_from) = from;
-                id(current_move_to) = to;
-                id(current_move_type) = "MOVE";
-
-                // if pawn move by 2 fields (16 indexes), we have to check en-passant for FEN
-                if ( std::abs(from - to) == 16 && pawn_move)
-                {
-                  std::vector<int> idx_to_check;
-                  if (id(white_to_move)) { // white
-                    if (from != 48) { // left diagonal (not a2 -> a4)
-                      idx_to_check.push_back(to - 1);
-                    }
-                    if (from != 55) { // right diagonal (not h2 -> h4)
-                      idx_to_check.push_back(to + 1);
-                    }
-                    for (int i = 0; i < idx_to_check.size(); i++) {
-                      // check if black pawns
-                      if (id(fen_position_previous)[idx_to_check[i]] == 'p') {
-                        id(fen_enpassant_index) = from - 8;
-                        break;
-                      }
-                    }
-                  } else { // black
-                    if (from != 8) { // left diagonal (not a7 -> a5)
-                      idx_to_check.push_back(to - 1);
-                    }
-                    if (from != 15) { // right diagonal (not h7 -> h5)
-                      idx_to_check.push_back(to + 1);
-                    }
-                    for (int i = 0; i < idx_to_check.size(); i++) {
-                      // check if black pawns
-                      if (id(fen_position_previous)[idx_to_check[i]] == 'P') {
-                        id(fen_enpassant_index) = from + 8;
-                        break;
-                      }
-                    }
-                  }
-                }
-
-                // prepare uci notation
-                id(update_uci_notation).execute();
-                // validate move
-                if (!replaying_lichess_move) {
-                  // check if move is legal
-                  id(check_chess_rules).execute();
-                } else {
-                  // we dont need to validate lichess moves
-                  id(valid_move) = (id(current_move_uci_lichess) == id(current_move_uci));
-                }
-              }
-            }
-
-            // still valid
-            if (id(valid_move)) {
-
-              // update fen
-              id(fen_position_current)[to] = id(fen_position_previous)[from];
-              id(fen_position_current)[from] = '0';
-
-              if (!id(lichess_game_running)) id(update_chess_board).execute();
-
-              // run pgn move extractor
-              id(update_pgn).execute();
-            }
-          }
-
-  # Script: validate_take — helper routine used by the main state machine / UI
-  - id: validate_take
-    parameters:
-      replaying_lichess_move: bool
-    then:
-      - lambda: |-
-          int from = -1;
-          int to = -1;
-          // find from index
-          auto it_from = std::find(id(raw_position_differences).begin(), id(raw_position_differences).end(), -1);
-          if (it_from != id(raw_position_differences).end()) {
-              from = std::distance(id(raw_position_differences).begin(), it_from);
-          }
-
-          // find to index
-          auto it_to = std::find(id(raw_position_differences).begin(), id(raw_position_differences).end(), 2);
-          if (it_to != id(raw_position_differences).end()) {
-              to = std::distance(id(raw_position_differences).begin(), it_to);
-          }
-
-          if (from > -1 && to > -1) {
-            // update global variables
-            id(moved_piece) = id(fen_position_previous)[from];
-            id(target_piece) = id(fen_position_previous)[to];
-
-            if (id(moved_piece) != '0'  && id(target_piece) != '0') {
-              id(current_move_from) = from;
-              id(current_move_to) = to;
-              id(current_move_type) = "TAKE";
-
-              // prepare uci notation
-              id(update_uci_notation).execute();
-              // validate move
-              if (!replaying_lichess_move) {
-                // check if move is legal
-                id(check_chess_rules).execute();
-              } else {
-                // we dont need to validate lichess moves
-                id(valid_move) = (id(current_move_uci_lichess) == id(current_move_uci));
-              }
-            }
-
-            // still valid
-            if (id(valid_move)) {
-            // update fen
-              id(fen_position_current)[to] = id(fen_position_previous)[from];
-              id(fen_position_current)[from] = '0';
-
-              if (!id(lichess_game_running)) id(update_chess_board).execute();
-
-              // run pgn move extractor
-              id(update_pgn).execute();
-            }
-          }
-
-  # Script: validate_castling — helper routine used by the main state machine / UI
-  - id: validate_castling
-    parameters:
-      replaying_lichess_move: bool
-    then:
-      - lambda: |-
-          int from_k = -1;
-          int to_k = -1;
-          int from_r = -1;
-          int to_r = -1;
-
-          // white
-          if (id(raw_position_differences)[60] == -1) {
-            from_k = 60;
-            if (id(raw_position_differences)[63] == -1) { // short
-              from_r = 63;
-              to_r = 61;
-              to_k = 62;
-              id(current_move_type) = "CASTLING_SHORT";
-            }
-            if (id(raw_position_differences)[56] == -1) { // long
-              from_r = 56;
-              to_r = 59;
-              to_k = 58;
-              id(current_move_type) = "CASTLING_LONG";
-            }
-          }
-          // black
-          if (id(raw_position_differences)[4] == -1) {
-            from_k = 4;
-            if (id(raw_position_differences)[7] == -1) { // short
-              from_r = 7;
-              to_r = 5;
-              to_k = 6;
-              id(current_move_type) = "CASTLING_SHORT";
-            }
-            if (id(raw_position_differences)[0] == -1) { // long
-              from_r = 0;
-              to_r = 3;
-              to_k = 2;
-              id(current_move_type) = "CASTLING_LONG";
-            }
-          }
-
-          // update global variables
-          if (from_k > -1 && to_k > -1 &&
-              chessboard_logic::matches_castling(id(raw_position_differences), from_k, to_k, from_r, to_r)) {
-
-            // store moved piece (we expect king)
-            id(moved_piece) = id(fen_position_previous)[from_k];
-            id(target_piece) = id(fen_position_previous)[to_k];
-
-            // check, if the moved piece is a king
-            if ((id(moved_piece) == 'K' || id(moved_piece) == 'k') && id(target_piece) == '0' ) {
-              // king move only is set as from - to
-              id(current_move_from) = from_k;
-              id(current_move_to) = to_k;
-
-              // prepare uci notation
-              id(update_uci_notation).execute();
-
-              // validate move
-              if (!replaying_lichess_move) {
-                // check if move is legal
-                id(check_chess_rules).execute();
-              } else {
-                // we dont need to validate lichess moves
-                id(valid_move) = (id(current_move_uci_lichess) == id(current_move_uci));
-              }
-            } else {
-              // reset moved piece if not the king
-              id(moved_piece) = '\0';
-            }
-
-            // still valid
-            if (id(valid_move)) {
-
-              // update fen
-              id(fen_position_current)[to_k] = id(fen_position_previous)[from_k];
-              id(fen_position_current)[from_k] = '0';
-
-              id(fen_position_current)[to_r] = id(fen_position_previous)[from_r];
-              id(fen_position_current)[from_r] = '0';
-
-              if (!id(lichess_game_running)) id(update_chess_board).execute();
-
-              // run pgn move extractor
-              id(update_pgn).execute();
-            }
-          }
-
-  # Script: validate_enpassant — helper routine used by the main state machine / UI
-  - id: validate_enpassant
-    parameters:
-      replaying_lichess_move: bool
-    then:
-      - lambda: |-
-          int from = -1;
-          int from_opponent = -1;
-          int to = -1;
-          // find from index
-          auto it_from = std::find(id(raw_position_differences).begin(), id(raw_position_differences).end(), -1);
-          if (it_from != id(raw_position_differences).end()) {
-              from = std::distance(id(raw_position_differences).begin(), it_from);
-              if (from % 8 > 0 && id(raw_position_differences)[from - 1] == 1) {
-                from_opponent = from - 1;
-              }
-              if (from % 8 < 7 && id(raw_position_differences)[from + 1] == 1) {
-                from_opponent = from + 1;
-              }
-
-              if (from_opponent > -1) {
-                // we deactivate the neighbour idx to find the goal
-                id(raw_position_differences)[from_opponent]  = 0;
-              }
-          }
-
-          // find to index
-          auto it_to = std::find(id(raw_position_differences).begin(), id(raw_position_differences).end(), 1);
-          if (it_to != id(raw_position_differences).end()) {
-              to = std::distance(id(raw_position_differences).begin(), it_to);
-          }
-
-          char from_opponent_piece = '0';
-
-          if (from > -1 && to > -1 && from_opponent > -1) {
-            // update global variables
-            id(moved_piece) = id(fen_position_previous)[from];
-            id(target_piece) = id(fen_position_previous)[to];
-            from_opponent_piece = toupper(id(fen_position_previous)[from_opponent]);
-          }
-
-          if ( (id(moved_piece) == 'P' || id(moved_piece) == 'p' ) && id(target_piece) == '0'  && from_opponent_piece == 'P' ) {
-
-            id(current_move_from) = from;
-            id(current_move_to) = to;
-            id(current_move_type) = "ENPASSANT";
-
-            // prepare uci notation
-            id(update_uci_notation).execute();
-
-            // validate move
-            if (!replaying_lichess_move) {
-              // check if move is legal
-              id(check_chess_rules).execute();
-            } else {
-              // we dont need to validate lichess moves
-              id(valid_move) = (id(current_move_uci_lichess) == id(current_move_uci));
-            }
-
-            // still valid
-            if (id(valid_move)) {
-
-              // update fen
-              id(fen_position_current)[to] = id(fen_position_previous)[from];
-              id(fen_position_current)[from] = '0';
-              id(fen_position_current)[from_opponent] = '0';
-
-              if (!id(lichess_game_running)) id(update_chess_board).execute();
-
-              // run pgn move extractor
-              id(update_pgn).execute();
-            }
-          }
-
-  # Script: update_fen_additional_fields — helper routine used by the main state machine / UI
-  - id: update_fen_additional_fields
-    mode: queued
-    then:
-      - lambda: |-
-          // update who to move
-          id(fen_position_current)[64] = (id(white_to_move) ? 'b' : 'w');
-
-          // update castling part (white)
-          if ((id(moved_piece) == 'K' || id(moved_piece) == 'R') && (id(fen_position_current)[65] == 'K' || id(fen_position_current)[66] == 'Q') ) { // white
-            // king
-            if (id(moved_piece) == 'K'){
-              id(fen_position_current)[65] = '-';
-              id(fen_position_current)[66] = '-';
-            } else { // rook
-                // K-rook
-                if (id(current_move_from) == 63) {
-                  id(fen_position_current)[65] = '-';
-                }
-                // Q-rook
-                if (id(current_move_from) == 56) {
-                  id(fen_position_current)[66] = '-';
-                }
-            }
-          }
-          // update castling part (black)
-          if ((id(moved_piece) == 'k' || id(moved_piece) == 'r') && (id(fen_position_current)[67] == 'k' || id(fen_position_current)[68] == 'q')) {
-            // king
-            if (id(moved_piece) == 'k'){
-              id(fen_position_current)[67] = '-';
-              id(fen_position_current)[68] = '-';
-            } else { // rook
-                // k-rook
-                if (id(current_move_from) == 7) {
-                  id(fen_position_current)[67] = '-';
-                }
-                // q-rook
-                if (id(current_move_from) == 0) {
-                  id(fen_position_current)[68] = '-';
-                }
-            }
-          }
-
-          //en passant field
-          if (id(fen_enpassant_index) > 0 && id(fen_enpassant_index) < 63) {
-            id(fen_position_current)[69] = id(chess_field_names)[id(fen_enpassant_index)].at(0);
-            id(fen_position_current)[70] = id(chess_field_names)[id(fen_enpassant_index)].at(1);
-          } else {
-            id(fen_position_current)[69] = '-';
-            id(fen_position_current)[70] = '-';
-          }
-
-          if (id(target_piece) == 'R') {
-            if (id(current_move_to) == 63) id(fen_position_current)[65] = '-';
-            if (id(current_move_to) == 56) id(fen_position_current)[66] = '-';
-          } else if (id(target_piece) == 'r') {
-            if (id(current_move_to) == 7) id(fen_position_current)[67] = '-';
-            if (id(current_move_to) == 0) id(fen_position_current)[68] = '-';
-          }
-
-          if (id(current_move_type) == "TAKE" || id(moved_piece) == 'p' || id(moved_piece) == 'P') {
-            id(halfmove_or_capture_counter) = 0;
-          } else {
-            ++id(halfmove_or_capture_counter);
-          }
-          id(fen_fullmove_number) = id(halfmove_counter) / 2 + (id(white_to_move) ? 1 : 2);
-
-  # Script: update_pgn — helper routine used by the main state machine / UI
-  - id: update_pgn
-    mode: queued
-    then:
-      - lambda: |-
-            // create pgn notation (internal)
-            std::string pgn_move = "";
-
-            if ((id(current_move_type) == "MOVE" ||  id(current_move_type) == "TAKE" ||  id(current_move_type) == "ENPASSANT") && id(current_move_to) > -1 && id(current_move_from) > -1) {
-
-              // from FEN-position to upper case
-              char fen_from = (char)toupper(id(fen_position_previous)[id(current_move_from)]);
-
-              // get type of piece has been moved
-              bool p_move = (bool)(fen_from == 'P');
-              bool q_move = (bool)(fen_from == 'Q');
-              bool q_1_move = (bool)(q_move && (id(n_queens_white) == 1 || id(n_queens_black) == 1));
-              bool pkb_move = (bool)(p_move || fen_from == 'K' || fen_from == 'B');
-              bool kb_move = (bool)(fen_from == 'K' || fen_from == 'B');
-
-              // we dont need P in notation
-              if (!p_move) {
-                pgn_move += fen_from;
-              }
-
-              //for pawns, king and bishops we dont need to use "from" field (and queens, as long 1 on the board)
-              if (id(current_move_type) == "MOVE" ) {
-                if (pkb_move || q_1_move) {
-                  // pgn without from field
-                  pgn_move += id(chess_field_names)[id(current_move_to)];
-                } else {
-                  // pgn with from field
-                  pgn_move += id(chess_field_names)[id(current_move_from)] + id(chess_field_names)[id(current_move_to)];
-                }
-              }
-
-              // if we take, add "x" to pgn
-              if (id(current_move_type) == "TAKE" ||  id(current_move_type) == "ENPASSANT") {
-                if (kb_move || (q_move && (id(n_queens_white) == 1 || id(n_queens_black) == 1))) {
-                  pgn_move += "x" + id(chess_field_names)[id(current_move_to)];
-                } else {
-                  pgn_move += id(chess_field_names)[id(current_move_from)] + "x" + id(chess_field_names)[id(current_move_to)];
-                }
-              }
-
-              if (p_move && id(current_move_uci).size() == 5) {
-                const char piece = id(current_move_uci)[4];
-                const char upper = static_cast<char>(std::toupper(piece));
-                pgn_move += '=';
-                pgn_move += upper;
-                id(fen_position_current)[id(current_move_to)] = id(white_to_move) ? upper : piece;
-              }
-            }
-
-            // CASTLING
-            if (id(current_move_type) == "CASTLING_SHORT" ) {
-                pgn_move += "O-O";
-            }
-            if (id(current_move_type) == "CASTLING_LONG" ) {
-                pgn_move += "O-O-O";
-            }
-
-            // check, mate, draw
-            pgn_move +=  id(last_move_pgn_additional);
-
-            id(last_move_pgn) = pgn_move;
-            if (!id(lichess_game_running)) id(last_move_pgn_sensor).update();
-
-  # Script: compare_raw_position — helper routine used by the main state machine / UI
-  - id: compare_raw_position
-    then:
-      - lambda: |-
-          if (!id(move_to_store_flag)) {
-            id(changed_position) = false;
-            for (int i = 0; i < 64; i++) {
-              if (id(raw_position_current)[i]  != id(raw_position_previous)[i])
-              {
-                id(changed_position) = true;
-                break;
-              }
-            }
-          }
-
-  # Script: compare_last_valid_position — helper routine used by the main state machine / UI
-  - id: compare_last_valid_position
-    then:
-      - lambda: |-
-          id(changed_last_valid_position) = false;
-          for (int i = 0; i < 64; i++) {
-            if (id(raw_position_current)[i]  != id(raw_position_last_valid)[i])
-            {
-              id(changed_last_valid_position) = true;
-              break;
             }
           }
 
@@ -4284,8 +3193,9 @@ script:
   - id: lichess_make_move
     then:
       - lambda: |-
-          const bool my_turn = id(white_to_move) == id(lichess_is_my_color_white);
-          const auto &move = id(current_move_uci);
+          const bool my_turn = chessboard_logic::white_to_move(chessboard_logic::game_position().committed) == id(lichess_is_my_color_white);
+          if (!chessboard_logic::game_position().preview) return;
+          const auto &move = chessboard_logic::game_position().preview->uci;
           const auto &game_id = id(lichess_game_id).state;
           if ((!my_turn && !id(lichess_opponent_at_board)) ||
               !chessboard_logic::is_uci_move(move) || game_id.length() != 8) return;
@@ -4348,8 +3258,7 @@ script:
           id(lichess_rechecking_pending) = false;
           id(lichess_restore_before_retry) = true;
           id(move_to_store_flag) = false;
-          id(reset_validator_flags).execute();
-          id(raw_position_last_valid) = id(raw_position_previous);
+          id(clear_staged_move).execute();
           id(display_message_white) = "{\"n_lines\": 2, \"line_0\": \"Move not confirmed\", \"line_1\": \"Restore last position\"}";
           id(display_message_black) = id(display_message_white);
           id(oled_show_page_message).execute();
@@ -4357,19 +3266,12 @@ script:
   - id: lichess_restore_initial_position
     then:
       - lambda: |-
-          id(reset_fen_position).execute();
-          id(reset_raw_position).execute();
+          id(reset_board_position).execute();
           id(reset_pgn_values).execute();
-          id(reset_validator_flags).execute();
-          id(white_to_move) = true;
           id(game_result).clear();
-          id(halfmove_counter) = 0;
-          id(n_queens_white) = 1;
-          id(n_queens_black) = 1;
           id(last_move_white).clear();
           id(last_move_black).clear();
           id(move_to_store_flag) = false;
-          id(invalid_move_counter) = -1;
           id(initial_position_state) = 3;
           id(lichess_played_moves).clear();
           id(lichess_resync_required) = false;
@@ -4397,8 +3299,7 @@ script:
           if (!changed && !force) return;
           if (changed && id(lichess_pending_move).empty()) {
             id(move_to_store_flag) = false;
-            id(reset_validator_flags).execute();
-            id(raw_position_last_valid) = id(raw_position_previous);
+            id(clear_staged_move).execute();
           }
 
           const std::string message = "{\"n_lines\": 2, \"line_0\": \"Play on board\", \"line_1\": \"" + next + "\"}";
@@ -4493,6 +3394,7 @@ script:
             id(lichess_rechecking_pending) = false;
             id(current_move_uci_lichess).clear();
             id(move_to_store_flag) = false;
+            id(clear_staged_move).execute();
             id(game_running) = false;
             id(display_message_white) = "{\"n_lines\": 2, \"line_0\": \"Sync with Lichess\", \"line_1\": \"Set initial position\"}";
             id(display_message_black) = id(display_message_white);
@@ -4506,7 +3408,7 @@ script:
               id(lichess_pending_request).clear();
               id(lichess_rechecking_pending) = false;
               id(move_to_store_flag) = true;
-              id(store_move).execute("");
+              id(store_move).execute();
             } else if (next_index < server_moves.size() || (full && id(lichess_rechecking_pending))) {
               id(lichess_reject_move).execute();
             }
@@ -4612,7 +3514,7 @@ script:
           id(update_raw_position_current).execute();
           id(initial_position_state_update).execute();
           // not during the gave
-          if (id(raw_position_current) == id(raw_position_init) && !id(lichess_game_running) &&
+          if (chessboard_logic::matches_board(chessboard_logic::starting_position(), id(raw_position_current)) && !id(lichess_game_running) &&
               id(mqtt_client)->is_connected()) {
             id(settle_clock).execute();
             id(game_running) = false;
@@ -4779,7 +3681,7 @@ script:
               id(lichess_challenge_id).clear();
               id(lichess_challenge_outgoing) = false;
               id(lichess_restore_initial_position).execute();
-              if (id(raw_position_current) != id(raw_position_init)) {
+              if (!chessboard_logic::matches_board(chessboard_logic::starting_position(), id(raw_position_current))) {
                 id(lichess_resync_required) = true;
                 id(game_running) = false;
               }
@@ -5043,7 +3945,7 @@ script:
           // update only if game is running
           if (id(game_running)) {
             // white to move
-            if (id(white_to_move)) {
+            if (chessboard_logic::white_to_move(chessboard_logic::game_position().committed)) {
               id(led_black_turn_off).execute();
               id(led_white_blue).execute();
             } else { // black to move
@@ -5058,9 +3960,9 @@ script:
       - lambda: |-
           // update only if game is running
           // if no valid move found, rise flag
-          if (id(valid_move)) {
+          if (chessboard_logic::game_position().preview) {
             // update leds
-            if (id(white_to_move)) {
+            if (chessboard_logic::white_to_move(chessboard_logic::game_position().committed)) {
               id(led_black_turn_off).execute();
               id(led_white_green).execute();
             } else {
@@ -5068,7 +3970,7 @@ script:
               id(led_white_turn_off).execute();
             }
           } else {
-            if (id(white_to_move)) {
+            if (chessboard_logic::white_to_move(chessboard_logic::game_position().committed)) {
               id(led_white_red).execute();
               id(led_black_turn_off).execute();
             } else {

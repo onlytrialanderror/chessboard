@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -26,12 +28,183 @@ inline std::string format_clock(uint32_t remaining) {
     return buffer;
 }
 
-inline bool matches_castling(const std::array<int, 64> &differences,
-                             int king_from, int king_to, int rook_from, int rook_to) {
-    std::array<int, 64> expected{};
-    expected[king_from] = expected[rook_from] = -1;
-    expected[king_to] = expected[rook_to] = 1;
-    return differences == expected;
+inline const chess_validator::TableState &starting_position() {
+    static const auto position = [] {
+        chess_validator::TableState initial;
+        chess_validator::get_table_state("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+                                         &initial);
+        return initial;
+    }();
+    return position;
+}
+
+inline bool white_to_move(const chess_validator::TableState &position) {
+    return position.next_color_to_play == chess_validator::COLOR_WHITE;
+}
+
+inline bool has_played_moves(const chess_validator::TableState &position) {
+    return position.move_counter > 1 || !white_to_move(position);
+}
+
+inline int occupied_color(int square) {
+    if (square & chess_validator::COLOR_WHITE) return 1;
+    if (square & chess_validator::COLOR_BLACK) return -1;
+    return 0;
+}
+
+inline bool matches_board(const chess_validator::TableState &position,
+                          const std::array<int, 64> &observed) {
+    for (int square = 0; square < 64; ++square) {
+        if (occupied_color(position.map[square]) != observed[square]) return false;
+    }
+    return true;
+}
+
+struct BoardChanges {
+    int from = -1;
+    int to = -1;
+    int king_from = -1;
+    int departures = 0;
+    int arrivals = 0;
+    int changed_squares = 0;
+    int pieces_removed = 0;
+
+    bool looks_like_reset() const {
+        return pieces_removed < -2 || pieces_removed > 4 || changed_squares > 6;
+    }
+};
+
+inline BoardChanges compare_board(const chess_validator::TableState &position,
+                                  const std::array<int, 64> &observed) {
+    BoardChanges changes;
+    const int mover = white_to_move(position) ? 1 : -1;
+    for (int square = 0; square < 64; ++square) {
+        const int before = occupied_color(position.map[square]);
+        const int after = observed[square];
+        if (before == after) continue;
+
+        ++changes.changed_squares;
+        changes.pieces_removed += (before != 0) - (after != 0);
+        if (before == mover) {
+            changes.from = square;
+            ++changes.departures;
+            if (position.map[square] & chess_validator::TYPE_KING) changes.king_from = square;
+        }
+        if (after == mover) {
+            changes.to = square;
+            ++changes.arrivals;
+        }
+    }
+    return changes;
+}
+
+struct BoardMove {
+    chess_validator::TableState position;
+    std::string uci;
+    std::string pgn;
+    const char *result = "";
+};
+
+struct GamePosition {
+    chess_validator::TableState committed = starting_position();
+    std::optional<BoardMove> preview;
+};
+
+inline GamePosition &game_position() {
+    // ESPHome emits its globals before custom includes, so keep these types here.
+    static GamePosition game;
+    return game;
+}
+
+inline std::string move_pgn(const chess_validator::TableState &before, const std::string &uci,
+                            int from, int to, int rook, int captured) {
+    using namespace chess_validator;
+    if (rook >= 0) return to > from ? "O-O" : "O-O-O";
+
+    const int piece = before.map[from];
+    const char symbol = std::toupper(piece_symbol(piece));
+    const bool pawn = piece & TYPE_PAWN;
+    const bool capture = before.map[to] || captured >= 0;
+    const bool single_queen = (piece & TYPE_QUEEN) &&
+        std::count(std::begin(before.map), std::end(before.map), piece) == 1;
+    std::string pgn;
+    if (!pawn) pgn += symbol;
+    // Keep the board's long notation for pieces that may need a source square.
+    if ((pawn && capture) || (!pawn && !(piece & (TYPE_KING | TYPE_BISHOP)) && !single_queen)) {
+        pgn.append(uci, 0, 2);
+    }
+    if (capture) pgn += 'x';
+    pgn.append(uci, 2, 2);
+    if (uci.size() == 5) {
+        pgn += '=';
+        pgn += static_cast<char>(std::toupper(uci[4]));
+    }
+    return pgn;
+}
+
+inline std::optional<BoardMove> prepare_board_move(
+    const chess_validator::TableState &before, const std::array<int, 64> &observed,
+    const BoardChanges &changes, char promotion_piece, std::string_view expected_uci,
+    bool validate_rules, chess_validator::INVALID_REASON &reason) {
+    using namespace chess_validator;
+    reason = VALID;
+    int from = changes.from;
+    int to = changes.to;
+    if (changes.departures == 2 && changes.arrivals == 2 && changes.king_from >= 0) {
+        from = changes.king_from;
+        const int mover = occupied_color(before.map[from]);
+        to = -1;
+        for (const int destination : {from - 2, from + 2}) {
+            if (destination >= 0 && destination < 64 && observed[destination] == mover &&
+                castling_rook_index(before, from, destination) >= 0) {
+                to = destination;
+                break;
+            }
+        }
+        if (to < 0) return std::nullopt;
+    } else if (changes.departures != 1 || changes.arrivals != 1) {
+        return std::nullopt;
+    }
+
+    const int piece = before.map[from];
+    const bool pawn = piece & TYPE_PAWN;
+    const int rook = castling_rook_index(before, from, to);
+    const int captured = en_passant_capture_index(before, from, to);
+    if (!validate_rules && expected_uci.empty() && !before.map[to]) {
+        // Even with rule checking disabled, wait for the other piece on special moves.
+        const int distance = abs(to - from);
+        if ((pawn && (distance == 7 || distance == 9) && captured < 0) ||
+            ((piece & TYPE_KING) && distance == 2 && rook < 0)) return std::nullopt;
+    }
+
+    std::string uci(4, ' ');
+    get_notation_from_index(from, uci.data());
+    get_notation_from_index(to, uci.data() + 2);
+    if (pawn && to / 8 == (white_to_move(before) ? 0 : 7)) {
+        uci += expected_uci.size() == 5 ? expected_uci[4] : promotion_piece;
+    }
+    if (!expected_uci.empty() && uci != expected_uci) return std::nullopt;
+
+    const auto after = apply_move(&before, uci.c_str());
+    if (!matches_board(after, observed)) return std::nullopt;
+    BoardMove move{after, uci, move_pgn(before, uci, from, to, rook, captured)};
+    if (validate_rules || !expected_uci.empty()) {
+        reason = is_move_invalid(&before, from, to);
+        if (reason != VALID) return std::nullopt;
+
+        if (is_king_in_check(&move.position, move.position.next_color_to_play)) {
+            if (is_check_mate(&move.position)) {
+                move.pgn += '#';
+                move.result = white_to_move(before) ? "1-0" : "0-1";
+            } else {
+                move.pgn += '+';
+            }
+        }
+        if (move.result[0] == '\0' && get_draw_reason(&move.position) != NO_DRAW) {
+            move.result = "1/2-1/2";
+        }
+    }
+    return move;
 }
 
 inline bool is_uci_move(std::string_view move) {
@@ -76,11 +249,10 @@ inline const char *lichess_time_result(std::string_view result, std::string_view
     return result == "1/2-1/2" ? "Time expired" : "Won by time";
 }
 
-inline std::string repetition_key(const std::string &fen) {
+inline std::string repetition_key(const chess_validator::TableState &position) {
+    const std::string fen = chess_validator::to_fen_string(&position);
     const auto counters = fen.rfind(' ', fen.rfind(' ') - 1);
     const auto en_passant = fen.rfind(' ', counters - 1);
-    chess_validator::TableState position;
-    if (!chess_validator::get_table_state(fen.c_str(), &position)) return {};
     if (position.en_passant_index >= 0) {
         const int to = position.en_passant_index;
         const int from_rank = to / 8 + (position.next_color_to_play == chess_validator::COLOR_WHITE ? 1 : -1);

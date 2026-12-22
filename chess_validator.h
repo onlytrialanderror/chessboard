@@ -88,8 +88,8 @@ enum DRAW_REASON : int {
 };
 
 struct TableState {
-    unsigned char map[64];
-    char next_color_to_play;
+    unsigned char map[64]{};
+    char next_color_to_play = COLOR_WHITE;
     bool white_king_castling = false;
     bool white_queen_castling = false;
     bool black_king_castling = false;
@@ -105,6 +105,8 @@ struct TableState {
     AvailableMoveIterator *first = nullptr , *last = nullptr;
     
     void operator=( const TableState& other ){
+        if (this == &other) return;
+        clear_available_moves();
         for( int i = 0 ; i < 64 ; i++ )map[i] = other.map[i];
         next_color_to_play = other.next_color_to_play;
         white_king_castling = other.white_king_castling;
@@ -114,27 +116,20 @@ struct TableState {
         en_passant_index = other.en_passant_index;
         half_move_clock = other.half_move_clock;
         move_counter = other.move_counter;
-        first = nullptr;
-        last = nullptr;
     }
 
-    TableState(){
-        first = nullptr;
-        last = nullptr;
-    }
-    TableState( const TableState& other ) : TableState() {
-        (*this) = other;
-        first = nullptr;
-        last = nullptr;
-    }
-    ~TableState(){
-        auto it = first;
-        while(it){
-            auto temp = it->next;
-            delete it;
-            it = temp;
+    TableState() = default;
+    TableState(const TableState &other) { *this = other; }
+    ~TableState() { clear_available_moves(); }
+
+    void clear_available_moves() {
+        while (first) {
+            auto *next = first->next;
+            delete first;
+            first = next;
         }
-    };
+        last = nullptr;
+    }
 };
 
 char buff[512];
@@ -147,6 +142,7 @@ bool            get_table_state( const char* fen_string , TableState* ptr_table_
     while( fen_string[string_size++] != '\0' ){};
     
     TableState& table_state = *ptr_table_state;
+    table_state.clear_available_moves();
 
     for( int i = 0 ; i< 64 ; i++ ) table_state.map[i] = SQUARE::NONE;
 
@@ -373,7 +369,21 @@ void            get_notation_from_index( int index , char* str ){
     }
     str[1] = (8-y) + 48;
 }
-const char*     to_fen_string( TableState* ptr_table_state ){
+char piece_symbol(int square) {
+    char symbol;
+    switch (square & ~(COLOR_WHITE | COLOR_BLACK)) {
+        case TYPE_PAWN:   symbol = 'P'; break;
+        case TYPE_KNIGHT: symbol = 'N'; break;
+        case TYPE_BISHOP: symbol = 'B'; break;
+        case TYPE_ROOK:   symbol = 'R'; break;
+        case TYPE_QUEEN:  symbol = 'Q'; break;
+        case TYPE_KING:   symbol = 'K'; break;
+        default:          return '0';
+    }
+    return square & COLOR_BLACK ? symbol - 'A' + 'a' : symbol;
+}
+
+const char*     to_fen_string( const TableState* ptr_table_state ){
     int string_iterator = 0;
     for( int y = 0 ; y < 8 ; y++ )
     for( int white_space_count = 0 , x = 0 ; x < 8 ; x++ )
@@ -387,19 +397,7 @@ const char*     to_fen_string( TableState* ptr_table_state ){
                 white_space_count = 0;
             }
 
-                 if( (square&COLOR_BLACK) && (square&TYPE_PAWN) )   buff[string_iterator++] = 'p';
-            else if( (square&COLOR_BLACK) && (square&TYPE_KNIGHT) ) buff[string_iterator++] = 'n';
-            else if( (square&COLOR_BLACK) && (square&TYPE_ROOK) )   buff[string_iterator++] = 'r';
-            else if( (square&COLOR_BLACK) && (square&TYPE_BISHOP) ) buff[string_iterator++] = 'b';
-            else if( (square&COLOR_BLACK) && (square&TYPE_QUEEN) )  buff[string_iterator++] = 'q';
-            else if( (square&COLOR_BLACK) && (square&TYPE_KING) )   buff[string_iterator++] = 'k'; 
-            else if( (square&COLOR_WHITE) && (square&TYPE_PAWN) )   buff[string_iterator++] = 'P';
-            else if( (square&COLOR_WHITE) && (square&TYPE_KNIGHT) ) buff[string_iterator++] = 'N';
-            else if( (square&COLOR_WHITE) && (square&TYPE_ROOK) )   buff[string_iterator++] = 'R';
-            else if( (square&COLOR_WHITE) && (square&TYPE_BISHOP) ) buff[string_iterator++] = 'B';
-            else if( (square&COLOR_WHITE) && (square&TYPE_QUEEN) )  buff[string_iterator++] = 'Q';
-            else if( (square&COLOR_WHITE) && (square&TYPE_KING) )   buff[string_iterator++] = 'K'; 
-
+            buff[string_iterator++] = piece_symbol(square);
         } else white_space_count++;
 
         if( x==7 && y!=7){
@@ -455,11 +453,35 @@ const char*     to_fen_string( TableState* ptr_table_state ){
 
     return buff;
 }
-TableState      apply_move( TableState* ptr_table_state , int source_index , int target_index , int promotion_unit ){
-    // Assumes that move is valid. Unexpected behavior if not!
-    TableState& old_state = *ptr_table_state;
+int castling_rook_index(const TableState &position, int from, int to) {
+    const int king = position.map[from];
+    if (!(king & TYPE_KING)) return -1;
+    const bool white = king & COLOR_WHITE;
+    const int home = white ? 60 : 4;
+    const int step = to > from ? 1 : -1;
+    if (from != home || to != home + 2 * step) return -1;
+    const int rook = home + (step > 0 ? 3 : -4);
+    if (position.map[rook] != (TYPE_ROOK | (white ? COLOR_WHITE : COLOR_BLACK))) return -1;
+    for (int square = home + step; square != rook; square += step) {
+        if (position.map[square]) return -1;
+    }
+    return rook;
+}
+
+int en_passant_capture_index(const TableState &position, int from, int to) {
+    const int piece = position.map[from];
+    if (!(piece & TYPE_PAWN) || to != position.en_passant_index || position.map[to]) return -1;
+    const bool white = piece & COLOR_WHITE;
+    const int forward = white ? -1 : 1;
+    if (to / 8 - from / 8 != forward || abs(to % 8 - from % 8) != 1) return -1;
+    const int captured = to - 8 * forward;
+    return position.map[captured] == (TYPE_PAWN | (white ? COLOR_BLACK : COLOR_WHITE)) ? captured : -1;
+}
+
+TableState      apply_move( const TableState* ptr_table_state , int source_index , int target_index , int promotion_unit ){
+    // The caller must provide valid indexes and a piece on the source square.
+    const TableState& old_state = *ptr_table_state;
     TableState ret = *ptr_table_state;
-    int delta_index = target_index - source_index;
     int source_square = old_state.map[source_index];
     int target_square = old_state.map[target_index];
     
@@ -515,13 +537,8 @@ TableState      apply_move( TableState* ptr_table_state , int source_index , int
     ret.map[source_index] = 0;
     ret.map[target_index] = old_state.map[source_index];
 
-    // En passant capture: the captured pawn is not on the target square, but
-    // directly behind it (from the capturing pawn's point of view).
-    if( (source_square&TYPE_PAWN) && !target_square && target_index == old_state.en_passant_index
-        && ( abs(delta_index)==7 || abs(delta_index)==9 ) ){
-        int captured_index = target_index + ( (source_square&COLOR_WHITE) ? 8 : -8 );
-        ret.map[captured_index] = 0;
-    }
+    const int captured = en_passant_capture_index(old_state, source_index, target_index);
+    if (captured >= 0) ret.map[captured] = 0;
 
     // Promotion
     if( (source_square&TYPE_PAWN) ){
@@ -531,48 +548,26 @@ TableState      apply_move( TableState* ptr_table_state , int source_index , int
         if( promoting ) ret.map[target_index] = promotion_unit + (source_square&(COLOR_WHITE+COLOR_BLACK));
     }
 
-    // En passant opportunity
-    if( source_square&TYPE_PAWN && abs(delta_index)==16 ){
-        if( source_square&COLOR_WHITE ) ret.en_passant_index = source_index-8;
-        if( source_square&COLOR_BLACK ) ret.en_passant_index = source_index+8;
-    } 
-    else {
-        ret.en_passant_index = -1;
+    ret.en_passant_index = -1;
+    if (source_square & TYPE_PAWN) {
+        const bool white = source_square & COLOR_WHITE;
+        const int stride = white ? -8 : 8;
+        if (source_index / 8 == (white ? 6 : 1) && target_index == source_index + 2 * stride &&
+            !target_square && !old_state.map[source_index + stride]) {
+            ret.en_passant_index = source_index + stride;
+        }
     }
-    
-    // Castling execution
-    if( source_square&TYPE_KING && abs(delta_index)==2 ){
-        if( source_square&COLOR_WHITE ){
-            if(delta_index>0){
-                //king castling
-                ret.white_king_castling = false;
-                ret.map[61] = old_state.map[63];
-                ret.map[63] = 0;
-            } else {
-                //queen castling
-                ret.white_queen_castling = false;
-                ret.map[59] = old_state.map[56];
-                ret.map[56] = 0;
-            }
-        }
-        if( source_square&COLOR_BLACK ){
-            if(delta_index>0){
-                //king castling
-                ret.black_king_castling = false;
-                ret.map[5] = old_state.map[7];
-                ret.map[7] = 0;
-            } else {
-                //queen castling
-                ret.black_queen_castling = false;
-                ret.map[3] = old_state.map[0];
-                ret.map[0] = 0;
-            }
-        }
+
+    const int rook = castling_rook_index(old_state, source_index, target_index);
+    if (rook >= 0) {
+        const int rook_target = (source_index + target_index) / 2;
+        ret.map[rook_target] = old_state.map[rook];
+        ret.map[rook] = 0;
     }
 
     return ret;
 }
-TableState      apply_move( TableState* ptr_table_state , const char* move ){
+TableState      apply_move( const TableState* ptr_table_state , const char* move ){
     // Assumes that move is valid. Unexpected behavior if not!
     int source_index = get_index_from_notation( move );
     int target_index = get_index_from_notation( &(move[2]) );
@@ -593,7 +588,7 @@ const char*     apply_move( const char* fen_string , const char* move ){
     ts = apply_move( &ts , move );
     return to_fen_string(&ts);
 }
-int64           fill_available_targets( TableState* ptr_table_state , int player_color ){
+int64           fill_available_targets( const TableState* ptr_table_state , int player_color ){
     int64 ret = 0;
     for( int y = 0 ; y < 8 ; y++ )
     for( int x = 0 ; x < 8 ; x++ )
@@ -675,8 +670,8 @@ int64           fill_available_targets( TableState* ptr_table_state , int player
     }
     return ret;
 }
-bool            is_king_in_check(TableState* ptr_table_state , int king_color ){
-    TableState& table_state = *ptr_table_state;
+bool            is_king_in_check(const TableState* ptr_table_state , int king_color ){
+    const TableState& table_state = *ptr_table_state;
     int king_index=-1;
     for( int i = 0 ; i < 64 && king_index==-1 ; i++ )
         if( table_state.map[i] == (TYPE_KING|king_color) )
@@ -686,8 +681,8 @@ bool            is_king_in_check(TableState* ptr_table_state , int king_color ){
     int64 danger_zone = fill_available_targets(ptr_table_state,opponent_color);
     return danger_zone & (1ULL<<king_index);
 }
-INVALID_REASON  is_move_invalid( TableState* ptr_table_state , int source_index , int target_index  ){
-    TableState& table_state = *ptr_table_state;
+INVALID_REASON  is_move_invalid( const TableState* ptr_table_state , int source_index , int target_index  ){
+    const TableState& table_state = *ptr_table_state;
     if (source_index < 0 || source_index >= 64 || target_index < 0 || target_index >= 64)
         return INVALID_UNIT_MOVE;
     if( target_index == source_index ) return SAME_PLACE;
@@ -715,12 +710,8 @@ INVALID_REASON  is_move_invalid( TableState* ptr_table_state , int source_index 
         const int forward = white ? -1 : 1;
         if (delta_x != 0) {
             if (abs(delta_x) != 1 || delta_y != forward) return INVALID_UNIT_MOVE;
-            if (!target_square) {
-                if (target_index != table_state.en_passant_index) return INVALID_UNIT_MOVE;
-                const int captured = target_index - forward * 8;
-                if (table_state.map[captured] != (TYPE_PAWN | (white ? COLOR_BLACK : COLOR_WHITE)))
-                    return INVALID_UNIT_MOVE;
-            }
+            if (!target_square && en_passant_capture_index(table_state, source_index, target_index) < 0)
+                return INVALID_UNIT_MOVE;
         } else {
             if (target_square) return INVALID_UNIT_MOVE;
             if (delta_y != forward &&
@@ -761,12 +752,11 @@ INVALID_REASON  is_move_invalid( TableState* ptr_table_state , int source_index 
     
     }
     else if ( source_square & SQUARE::TYPE_KING ){
-        bool black_king_castling  = table_state.black_king_castling && (source_square&COLOR_BLACK) && (table_state.map[7]&COLOR_BLACK) && (table_state.map[7]&TYPE_ROOK) && source_index == 4 && target_index == 6 && (table_state.map[5]==0) && (table_state.map[6]==0) ;
-        bool black_queen_castling = table_state.black_queen_castling && (source_square&COLOR_BLACK) && (table_state.map[0]&COLOR_BLACK) && (table_state.map[0]&TYPE_ROOK) && source_index == 4 && target_index == 2 && (table_state.map[1]==0) && (table_state.map[2]==0) && (table_state.map[3]==0) ;
-        bool white_king_castling  = table_state.white_king_castling && (source_square&COLOR_WHITE) && (table_state.map[63]&COLOR_WHITE) && (table_state.map[63]&TYPE_ROOK) && source_index == 60 && target_index == 62 && (table_state.map[61]==0) && (table_state.map[62]==0) ;
-        bool white_queen_castling = table_state.white_queen_castling && (source_square&COLOR_WHITE) && (table_state.map[56]&COLOR_WHITE) && (table_state.map[56]&TYPE_ROOK) && source_index == 60 && target_index == 58 && (table_state.map[57]==0) && (table_state.map[58]==0) && (table_state.map[59]==0) ;
-        
-        bool any_castling = ( black_king_castling || black_queen_castling || white_king_castling || white_queen_castling );
+        const bool short_castling = delta_x > 0;
+        const bool rights = source_square & COLOR_WHITE
+            ? (short_castling ? table_state.white_king_castling : table_state.white_queen_castling)
+            : (short_castling ? table_state.black_king_castling : table_state.black_queen_castling);
+        const bool any_castling = rights && castling_rook_index(table_state, source_index, target_index) >= 0;
         if( !any_castling && ( abs(delta_x)>1 || abs(delta_y)>1 ) ) 
             return INVALID_UNIT_MOVE;
         if( any_castling ){
@@ -789,7 +779,7 @@ INVALID_REASON  is_move_invalid( TableState* ptr_table_state , int source_index 
     
     return VALID;
 }
-INVALID_REASON  is_move_invalid( TableState* ptr_table_state , const char* move  ){
+INVALID_REASON  is_move_invalid( const TableState* ptr_table_state , const char* move  ){
     int source_index = 0 ;
     int target_index = 0 ;
     source_index = get_index_from_notation(move);
