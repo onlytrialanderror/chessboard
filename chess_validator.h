@@ -46,13 +46,6 @@
     }
 */
 
-#ifndef CHESS_VALIDATOR_H
-#define CHESS_VALIDATOR_H
-
-#include <cstdio>
-#include <cstdlib>
-
-
 namespace chess_validator {
 
 typedef long long int int64;
