@@ -83,7 +83,8 @@ mqtt:
   broker: !secret mqtt_broker
   username: !secret mqtt_user
   password: !secret mqtt_password
-  certificate_authority: !include {file: hivemq.pem}
+  #certificate_authority: !include {file: hivemq.pem}
+  tls: true
   client_id: "chessboard"
   clean_session: false
   on_connect:
