@@ -46,6 +46,13 @@
     }
 */
 
+#ifndef CHESS_VALIDATOR_H
+#define CHESS_VALIDATOR_H
+
+#include <cstdio>
+#include <cstdlib>
+
+
 namespace chess_validator {
 
 typedef long long int int64;
@@ -83,7 +90,7 @@ enum DRAW_REASON : int {
     NO_DRAW = 0 ,
     STALEMATE ,
     INSUFFICIENT_MATERIAL ,
-    FIFTY_MOVES 
+    SEVENTYFIVE_MOVES 
 };
 
 struct TableState {
@@ -278,38 +285,41 @@ bool            get_table_state( const char* fen_string , TableState* ptr_table_
     while( fen_string[string_iterator] == ' ' )string_iterator++;
 
     // Fourth field: EN passant field
-    int en_passant_square = 0;
-    for ( int i = 0 ; i < 2; i ++) {
+    int en_passant_square = -1;
+    if( fen_string[string_iterator] == '-' ){
+        string_iterator++;
+    } else {
+        int en_passant_file;
         switch (fen_string[string_iterator++]){
-            case '-': i = 3 ; break;
-            case 'h': en_passant_square += 7; break;
-            case 'g': en_passant_square += 6; break;
-            case 'f': en_passant_square += 5; break;
-            case 'e': en_passant_square += 4; break;
-            case 'd': en_passant_square += 3; break;
-            case 'c': en_passant_square += 2; break;
-            case 'b': en_passant_square += 1; break;
-            case 'a': en_passant_square += 0; break;
-            case '3': en_passant_square += 40; break;
-            case '6': en_passant_square += 16; break;
+            case 'h': en_passant_file = 7; break;
+            case 'g': en_passant_file = 6; break;
+            case 'f': en_passant_file = 5; break;
+            case 'e': en_passant_file = 4; break;
+            case 'd': en_passant_file = 3; break;
+            case 'c': en_passant_file = 2; break;
+            case 'b': en_passant_file = 1; break;
+            case 'a': en_passant_file = 0; break;
             default: return false;
         }
+        int en_passant_rank;
+        switch (fen_string[string_iterator++]){
+            case '3': en_passant_rank = 40; break;
+            case '6': en_passant_rank = 16; break;
+            default: return false;
+        }
+        en_passant_square = en_passant_file + en_passant_rank;
     }
-    if( en_passant_square != 0 )    table_state.en_passant_index = en_passant_square;
-    else                            table_state.en_passant_index = -1;
+    table_state.en_passant_index = en_passant_square;
     
     while( fen_string[string_iterator] == ' ' )string_iterator++;
     
     // Fifth field: halfmove clock
-    char* endptr;
-    table_state.half_move_clock = strtol(&fen_string[string_iterator], &endptr, 10);
-    string_iterator += (endptr - &fen_string[string_iterator]);
+    table_state.half_move_clock = atoi( &fen_string[string_iterator++] );
 
     while( fen_string[string_iterator] == ' ' )string_iterator++;
 
     // Sixth field: moves counter
-    table_state.move_counter = strtol(&fen_string[string_iterator], &endptr, 10);
-    string_iterator += (endptr - &fen_string[string_iterator]);
+    table_state.move_counter = atoi( &fen_string[string_iterator++] );
 
     return true;
 
@@ -506,7 +516,15 @@ TableState      apply_move( TableState* ptr_table_state , int source_index , int
 
     ret.map[source_index] = 0;
     ret.map[target_index] = old_state.map[source_index];
-    
+
+    // En passant capture: the captured pawn is not on the target square, but
+    // directly behind it (from the capturing pawn's point of view).
+    if( (source_square&TYPE_PAWN) && !target_square && target_index == old_state.en_passant_index
+        && ( abs(delta_index)==7 || abs(delta_index)==9 ) ){
+        int captured_index = target_index + ( (source_square&COLOR_WHITE) ? 8 : -8 );
+        ret.map[captured_index] = 0;
+    }
+
     // Promotion
     if( (source_square&TYPE_PAWN) ){
         bool promoting = false;
@@ -639,11 +657,8 @@ int64           fill_available_targets( TableState* ptr_table_state , int player
                     for( int steps = 1 ; x+dx*steps>=0 && x+dx*steps <=7 && y+dy*steps>=0 && y+dy*steps <=7 ; steps++ ){
                         int target_index = (x+dx*steps) + (y+dy*steps)*8;
                         int target_square = ptr_table_state->map[target_index];
-                        // If you hit a friendly piece (target_square & player_color), you stop in that direction.
                         if( target_square & player_color ) break;
                         ret |= (1ULL<<target_index);
-                        // If you hit an enemy piece (target_square && !(target_square & player_color)), 
-                        // you include that square and then stop in that direction.
                         if( target_square && !(target_square & player_color) ) break;
                     }
                 }
@@ -654,8 +669,7 @@ int64           fill_available_targets( TableState* ptr_table_state , int player
                     int dx = dxs[j] , dy = dys[j];
                     if( x+dx>=0 && x+dx <=7 && y+dy>=0 && y+dy <=7 ){
                         int target_index = (x+dx) + (y+dy)*8;
-                        // we check if all the target squares are occupied by a friendly unit
-                        if(  (ptr_table_state->map[target_index] & player_color) ) continue;
+                        if(  (ptr_table_state->map[target_index] & player_color) ) break;
                         ret |= (1ULL<<target_index);
                     }
                 }
@@ -760,19 +774,21 @@ INVALID_REASON  is_move_invalid( TableState* ptr_table_state , int source_index 
         bool black_king_castling  = table_state.black_king_castling && (source_square&COLOR_BLACK) && (table_state.map[7]&COLOR_BLACK) && (table_state.map[7]&TYPE_ROOK) && source_index == 4 && target_index == 6 && (table_state.map[5]==0) && (table_state.map[6]==0) ;
         bool black_queen_castling = table_state.black_queen_castling && (source_square&COLOR_BLACK) && (table_state.map[0]&COLOR_BLACK) && (table_state.map[0]&TYPE_ROOK) && source_index == 4 && target_index == 2 && (table_state.map[1]==0) && (table_state.map[2]==0) && (table_state.map[3]==0) ;
         bool white_king_castling  = table_state.white_king_castling && (source_square&COLOR_WHITE) && (table_state.map[63]&COLOR_WHITE) && (table_state.map[63]&TYPE_ROOK) && source_index == 60 && target_index == 62 && (table_state.map[61]==0) && (table_state.map[62]==0) ;
-        bool white_queen_castling = table_state.white_queen_castling && (source_square&COLOR_WHITE) && (table_state.map[56]&COLOR_WHITE) && (table_state.map[56]&TYPE_ROOK) && source_index == 60 && target_index == 58 && (table_state.map[57]==0) && (table_state.map[58]==0) && (table_state.map[59]==0) ;        
+        bool white_queen_castling = table_state.white_queen_castling && (source_square&COLOR_WHITE) && (table_state.map[56]&COLOR_WHITE) && (table_state.map[56]&TYPE_ROOK) && source_index == 60 && target_index == 58 && (table_state.map[57]==0) && (table_state.map[58]==0) && (table_state.map[59]==0) ;
+        
         bool any_castling = ( black_king_castling || black_queen_castling || white_king_castling || white_queen_castling );
-
         if( !any_castling && ( abs(delta_x)>1 || abs(delta_y)>1 ) ) 
             return INVALID_UNIT_MOVE;
-        if( any_castling ) {
-            // king in check before castling ?
-            if( is_king_in_check(ptr_table_state,ptr_table_state->next_color_to_play) ) return INVALID_UNIT_MOVE;
-            // king in check during castling ?
-            int half_target_index = target_index > source_index ? source_index + 1 : source_index - 1;            
-            TableState castling_inbetween_state = apply_move( ptr_table_state , source_index , half_target_index , TYPE_QUEEN );                        
-            if( is_king_in_check(&castling_inbetween_state,ptr_table_state->next_color_to_play) ) return INVALID_UNIT_MOVE;
-        }        
+        if( any_castling ){
+            // The king cannot castle while in check...
+            if( is_king_in_check( ptr_table_state , table_state.next_color_to_play ) )
+                return INVALID_UNIT_MOVE;
+            // ...nor through a square attacked by the opponent.
+            int transit_index = source_index + ( (target_index > source_index) ? 1 : -1 );
+            TableState transit_state = apply_move( ptr_table_state , source_index , transit_index , TYPE_QUEEN );
+            if( is_king_in_check( &transit_state , table_state.next_color_to_play ) )
+                return INVALID_UNIT_MOVE;
+        }
     } 
 
     int current_player_color = ptr_table_state->next_color_to_play;
@@ -797,16 +813,8 @@ INVALID_REASON  is_move_invalid( const char* fen_string , const char* move  ){
 }
 
 void            fill_valid_moves( TableState* ptr_table_state ){
-    // Clear previous moves to avoid memory leaks
-    auto it = ptr_table_state->first;
-    while (it) {
-        auto temp = it->next;
-        delete it;
-        it = temp;
-    }
-    ptr_table_state->first = nullptr;
-    ptr_table_state->last = nullptr;
-
+    if( ptr_table_state->first ) return;
+    
     for( int y = 0 ; y < 8 ; y++ )
     for( int x = 0 ; x < 8 ; x++ )
     {
@@ -896,13 +904,13 @@ bool            is_check_mate( TableState* ptr_table_state ){
 }
 bool            is_check_mate( const char* fen_string ){
     TableState ts;
-    if( get_table_state(fen_string,&ts) == false ) return false;
+    get_table_state(fen_string,&ts);
     return is_check_mate( &ts );
 }
 
 DRAW_REASON     get_draw_reason( TableState* ptr_table_state ){
-    if( ptr_table_state->move_counter >= 50 ){
-        return DRAW_REASON::FIFTY_MOVES;
+    if( ptr_table_state->move_counter >= 75 ){
+        return DRAW_REASON::SEVENTYFIVE_MOVES;
     }
     int white_even_bishops = 0;
     int white_odd_bishops = 0;
