@@ -2,10 +2,6 @@
 
 This module intentionally keeps most helpers small and dependency-light. Many functions
 return JSON strings/dicts that are forwarded to other components (e.g., UI or AppDaemon).
-
-Notes:
-- Formatting/comment updates only: runtime behavior is unchanged.
-- Some naming (e.g., `withdrawTornament`) is kept as-is for compatibility.
 """
 
 import json
@@ -143,89 +139,64 @@ def td_to_sec(x):
     # fallback if it ever becomes ms-int again
     return int(round(int(x) / 1000))
 
-def check_game_over(dat):
-    """
-    Detect whether a Lichess event payload indicates that a game is over.
+def check_game_over(event):
+    """Stop the board stream only after a terminal game state."""
+    event_type = event.get("type")
+    if event_type == "gameFull":
+        event = event.get("state", {})
+    return (
+        event_type in {"gameState", "gameFull"}
+        and event.get("status", "started") not in {"created", "started"}
+    )
 
-    Accepts either a dict or a JSON string and checks the relevant event types.
-    """
-    break_game = False
-    if isinstance(dat, str):
-        dat = json.loads(dat)
-        # Stream payloads sometimes arrive as JSON strings; normalize to dict.
-    if (dat.get('type', None) == 'gameState' and dat.get('status', None) != 'started'):
-        break_game = True
-    if (dat.get('type', None) == 'gameFull' and dat.get('state', {}).get('status', None) != 'started'):
-        break_game = True
-    if (dat.get('type', None) == 'opponentGone' and dat.get('gone', None) == True and dat.get('claimWinInSeconds', None) == 0):
-        break_game = True
 
-    return break_game
+def reduce_response_board(gid, event):
+    """Forward the same move history and clocks for updates and full snapshots."""
+    event_type = event.get("type")
+    if event_type in {"gameState", "gameFull"}:
+        state = event.get("state", {}) if event_type == "gameFull" else event
+        moves = (state.get("moves") or "").split()
 
-def reduce_response_board(gid, dat):
-    """
-    Reduce/compact board stream responses into a smaller JSON-friendly dict.
+        def milliseconds(field):
+            value = state.get(field)
+            if isinstance(value, timedelta):
+                return int(value.total_seconds() * 1000)
+            if isinstance(value, (int, float)):
+                return int(value)
+            return None
 
-    Used to limit payload size when forwarding game information.
-    """
-    reduced_data = dat
-
-    if dat.get("type") == "gameState":
-        reduced_data = {
-            "type": dat.get("type", ""),
-            "wclk": f"{td_to_sec(dat.get('wtime'))}+{td_to_sec(dat.get('winc'))}",
-            "bclk": f"{td_to_sec(dat.get('btime'))}+{td_to_sec(dat.get('binc'))}",
-            "state": dat.get("status", ""),
-            "win": {"white": "w", "black": "b"}.get(dat.get("winner", ""), ""),
-            "wdraw": int(bool(dat.get("wdraw", False))),
-            "bdraw": int(bool(dat.get("bdraw", False))),
-            "wback": int(bool(dat.get("wtakeback", False))),
-            "bback": int(bool(dat.get("btakeback", False))),
-            "n": len(dat.get("moves", "").split()) if dat.get("moves") else -1,
-            "last": dat.get("moves", "").split()[-1] if dat.get("moves") else "",
+        reduced = {
+            "type": event_type,
+            "state": state.get("status", ""),
+            "win": {"white": "w", "black": "b"}.get(state.get("winner"), ""),
+            "wdraw": int(bool(state.get("wdraw"))),
+            "bdraw": int(bool(state.get("bdraw"))),
+            "wback": int(bool(state.get("wtakeback"))),
+            "bback": int(bool(state.get("btakeback"))),
+            "n": len(moves),
+            "last": moves[-1] if moves else "",
+            "moves": " ".join(moves),
             "id": gid,
         }
+        for color in ("w", "b"):
+            clock = milliseconds(color + "time")
+            if clock is not None and clock >= 0:
+                reduced[color + "time_ms"] = clock
+                increment = milliseconds(color + "inc") or 0
+                reduced[color + "clk"] = f"{round(clock / 1000)}+{round(increment / 1000)}"
 
-    if dat.get("type") == "gameFull":
-        reduced_data = {
-            "type": dat.get("type", ""),
-            "wid": "{}: {}".format(
-                dat.get("white", {}).get("name", "white"),
-                dat.get("white", {}).get("rating", 0),
-            ),
-            "bid": "{}: {}".format(
-                dat.get("black", {}).get("name", "black"),
-                dat.get("black", {}).get("rating", 0),
-            ),
-            "wclk": "{}+{}".format(
-                round(dat.get("state", {}).get("wtime", 0) / 1000),
-                round(dat.get("state", {}).get("winc", 0) / 1000),
-            ),
-            "bclk": "{}+{}".format(
-                round(dat.get("state", {}).get("btime", 0) / 1000),
-                round(dat.get("state", {}).get("binc", 0) / 1000),
-            ),
-            "state": dat.get("state", {}).get("status", ""),
-            "win": {"white": "w", "black": "b"}.get(dat.get("state", {}).get("winner", ""), ""),
-            "wdraw": int(dat.get("state", {}).get("wdraw", False)),
-            "bdraw": int(dat.get("state", {}).get("bdraw", False)),
-            "wback": int(dat.get("state", {}).get("wtakeback", False)),
-            "bback": int(dat.get("state", {}).get("btakeback", False)),
-            "last": dat.get("state", {}).get("moves", "").split()[-1] if dat.get("moves") else "",
-            "id": gid,
-        }
+        if event_type == "gameFull":
+            for color in ("white", "black"):
+                player = event.get(color, {})
+                reduced[color[0] + "id"] = f"{player.get('name', color)}: {player.get('rating', 0)}"
+        return reduced
 
-    if dat.get("type") == "chatLine":
-        reduced_data = {"type": "chatLine", "text": dat.get("text", ""), "id": gid}
-        max_text_length = 255 - len(json.dumps({"type": "chatLine", "id": "12345678", "text": ""}))
-        # Ensure the resulting JSON stays within typical message-size limits.
-        if len(reduced_data["text"]) > max_text_length:
-            reduced_data["text"] = reduced_data["text"][: max_text_length - 3] + "..."
+    if event_type == "chatLine":
+        text = event.get("text", "")
+        return {"type": "chatLine", "text": text[:200] + ("..." if len(text) > 200 else ""), "id": gid}
 
-    if dat.get("type") == "opponentGone":
-        reduced_data["id"] = gid
+    return {**event, "id": gid}
 
-    return reduced_data
 
 def reduce_response_event(dat):
     """
@@ -269,7 +240,9 @@ def reduce_response_event(dat):
                 "win": {"white": "1-0", "black": "0-1"}.get(dat.get("game", {}).get("winner", ""), ""),
             }
     elif dat.get("type") == "challenge":
-            challenge = dat.get("challenge", {})    
+            challenge = dat.get("challenge", {})
+            if challenge.get("direction") == "out":
+                return None
             reduced_data  = {
                 "type": dat.get("type", ""),
                 "gameId": challenge.get("id", ""),
@@ -328,115 +301,64 @@ def abortRunningGames(lichess_client, self_log=default_log):
             lichess_client.board.abort_game(game_id=game["gameId"])
 
 def createGame(json_data, lichess_client, lichess_client_opponent, self_log=default_log):
-    """
-    Create a new game or seek/challenge based on the given request payload.
+    """Return whether a public seek, direct challenge or AI game was created."""
+    opponent = json_data.get("opponentname")
+    response = {
+        "type": "createdGameId",
+        "request_id": json_data.get("request_id", ""),
+        "status": "failed",
+        "id": "idle",
+        "error": "Failed to create game",
+    }
+    if not opponent:
+        response["error"] = "No opponent name provided"
+        return json.dumps(response)
 
-    Supports:
-    - random seek
-    - direct challenge vs human
-    - AI challenge using `AI_<level>` format
-    - optional 'otb' mode where an opponent client may auto-accept
-    """
-
-    request_id = json_data.get("request_id", "idle")
-
-    if json_data.get("opponentname"):
-
-        opponetns_name = json_data.get("opponentname", None)
-
-        game_id = "idle"
-        game_data = {"error": "Failed to create game"}
-        
-
-        if opponetns_name == "random":
-            # 'random' uses a seek (open challenge) instead of targeting a user.
-            if self_log:
-                self_log(f"Seek new game ({json_data.get('time_m', 15)}+{json_data.get('increment', 0)})")
+    color = json_data.get("color", "random")
+    increment = json_data.get("increment", 0)
+    rated = json_data.get("rated", False)
+    try:
+        if opponent == "random":
             lichess_client.board.seek(
                 time=json_data.get("time_m", 15),
-                increment=json_data.get("increment", 0),
-                rated=json_data.get("rated", False),
-                color=json_data.get("color", "random"),
+                increment=increment,
+                rated=rated,
+                color=color,
             )
+            response.update(kind="seek", id="seek", status="success", error="")
         else:
-            username, level = parse_username_string(opponetns_name)
-            if self_log:
-                self_log(f"Seek new challenge with {opponetns_name} " + f"({json_data.get('time_s')}+{json_data.get('increment')}), otb={json_data.get('otb')}")
-
-            if level == 0:
-                if json_data.get("otb") == "yes":
-                    game_data = lichess_client.challenges.create(
-                        username=username,
-                        rated=json_data.get("rated", False),
-                        clock_limit=json_data.get("time_s", 600),
-                        clock_increment=json_data.get("increment", 0),
-                        color=json_data.get("color"),
-                        variant="standard",
-                    )
-                    if len(game_data.get("id", "")) == 8:
-                        if lichess_client_opponent is not None:
-                            lichess_client_opponent.challenges.accept(game_data["id"])
-                        else:
-                            self_log(f"Accepting of the challenge is not possible. Wait till opponent accepts the challenge!")
-                        game_id = game_data["id"]
-                    else:
-                        game_id = ""
-                else:
-                    game_data = lichess_client.challenges.create(
-                        username=username,
-                        rated=json_data.get("rated", False),
-                        clock_limit=json_data.get("time_s", 600),
-                        clock_increment=json_data.get("increment", 0),
-                        color=json_data.get("color"),
-                        variant="standard",
-                    )
-                    if len(game_data.get("id", "")) != 8:
-                        game_id = ""
-            else:
-                # Non-zero level indicates an AI opponent (see `parse_username_string`).
-                game_data = lichess_client.challenges.create_ai(
-                    level=level,
-                    clock_limit=json_data.get("time_s", 600),
-                    clock_increment=json_data.get("increment", 0),
-                    color=json_data.get("color"),
-                    variant="standard",
-                )
-                if len(game_data.get("id", "")) == 8:
-                    game_id = game_data["id"]
-                else:
-                    game_id = ""
-
-        if game_id == "idle":
-            data = {"type": "createdGameId", "id": "seek", "status": "success", "error": "", "request_id": request_id}
-        else:
-            if len(game_id) == 8:
-                data = {"type": "createdGameId", "id": game_id, "status": "success", "error": "", "request_id": request_id}
-            else:
-                data = {
-                    "type": "createdGameId",
-                    "id": "idle",
-                    "status": "failed",
-                    "error": game_data.get("error", "Failed to create game"),
-                    "request_id": request_id
-                }
-        return json.dumps(data)
-    else:
-        return json.dumps(
-            {
-                "type": "createdGameId",
-                "id": "idle",
-                "status": "error",
-                "error": "No opponent name provided",
-                "request_id": request_id
+            username, level = parse_username_string(opponent)
+            options = {
+                "clock_limit": json_data.get("time_s", 600),
+                "clock_increment": increment,
+                "color": color,
+                "variant": "standard",
             }
-        )
+            if level:
+                game = lichess_client.challenges.create_ai(level=level, **options)
+                resource_id = game.get("id", "")
+                kind = "game"
+            else:
+                challenge = lichess_client.challenges.create(username=username, rated=rated, **options)
+                resource_id = challenge.get("id", "")
+                kind = "challenge"
+            if isinstance(resource_id, str) and len(resource_id) == 8:
+                response.update(kind=kind, id=resource_id, status="success", error="")
+                if kind == "challenge" and json_data.get("otb") == "yes" and lichess_client_opponent is not None:
+                    try:
+                        lichess_client_opponent.challenges.accept(resource_id)
+                    except Exception as error:
+                        self_log(f"Automatic accept failed ({type(error).__name__})", level="WARNING")
+                        response["error"] = "Challenge sent. Automatic accept failed."
+    except Exception as error:
+        self_log(f"Create game failed ({type(error).__name__})", level="WARNING")
+    return json.dumps(response)
 
 
-def withdrawTornament(json_data, lichess_client, self_log=default_log):
-    """
-    Withdraw from an arena tournament by id.
-    """
-    lichess_client.tournaments.withdraw_arena(json_data.get("id"))
+def withdrawTournament(json_data, lichess_client, self_log=default_log):
+    """Withdraw from an arena tournament by id."""
+    lichess_client.tournaments.withdraw_arena(json_data["id"])
+
 
 def joinTournamentByName(json_data, lichess_client, self_log=default_log):
     """
@@ -514,23 +436,18 @@ def joinTournamentById(json_data, lichess_client, self_log=default_log):
     return json.dumps(data)
 
 def acceptChallenge(json_data, lichess_client, self_log=default_log):
-    """
-    Accept a challenge by its id.
-    """
+    """A completed API call indicates success even when Berserk returns None."""
     challenge_id = json_data.get("id")
-    if len(challenge_id) == 8 and lichess_client.challenges.accept(challenge_id = challenge_id):
-        data = {
-            "type": "acceptChallenge",
-            "id": challenge_id,
-            "status": "success",
-        }
-    else:
-        data = {
-            "type": "acceptChallenge",
-            "id": challenge_id,
-            "status": "failed",
-        }
-    return json.dumps(data)
+    response = {"type": "acceptChallenge", "id": challenge_id, "status": "failed"}
+    if isinstance(challenge_id, str) and len(challenge_id) == 8:
+        try:
+            lichess_client.challenges.accept(challenge_id=challenge_id)
+        except Exception as error:
+            self_log(f"Accept challenge failed ({type(error).__name__})", level="WARNING")
+        else:
+            response["status"] = "success"
+    return json.dumps(response)
+
 
 def abort(lichess_client, current_game_id, self_log=default_log):
     """
@@ -577,9 +494,13 @@ def takeback(json_data, lichess_client, current_game_id, self_log=default_log):
     """
     Accept or decline a takeback offer based on `json_data['parameter']`.
     """
-    lichess_client.board.handle_takeback_offer(
-        game_id=current_game_id, accept=json_data.get("parameter")
-    )
+    accepted = json_data.get("parameter")
+    if isinstance(accepted, str):
+        accepted = {"yes": True, "no": False}.get(accepted.strip().lower())
+    if not isinstance(accepted, bool):
+        raise ValueError("Invalid takeback decision")
+    lichess_client.board.handle_takeback_offer(game_id=current_game_id, accept=accepted)
+
 
 
 def writeChatMessage(json_data, lichess_client, current_game_id, self_log=default_log):

@@ -7,6 +7,7 @@ esphome:
 
   includes:
     - chess_validator.h
+    - chessboard_logic.h
 
 
   # Do some initialition work
@@ -92,13 +93,12 @@ mqtt:
   on_connect:
     then:
       - lambda: |-
-          id(update_lichess_token).execute(true);          
+          id(update_lichess_token).execute(true);
+          id(lichess_sync_game).execute(true);
   on_disconnect:
     then:
       - lambda: |-
-          id(perform_lichess_api_call).execute("token_opponent", "idle", "");
-          id(perform_lichess_api_call).execute("token_main", "idle", "");
-          id(perform_lichess_api_call).execute("game_id", "idle", "");
+          id(lichess_snapshot_ready) = false;
 
 # -----------------------------------------------------------------------------
 # Captive portal for fallback AP
@@ -345,7 +345,7 @@ globals:
 
   # Initial FEN position as array (standard chess starting position)
   - id: fen_position_init
-    type: std::array<char, 76>
+    type: std::array<char, 71>
     initial_value: |-
       {
         'r','n','b','q','k','b','n','r',
@@ -357,14 +357,12 @@ globals:
         'P','P','P','P','P','P','P','P',
         'R','N','B','Q','K','B','N','R',
         'w','K','Q','k','q',
-        '-', '-',
-        '0', '0',
-        '0', '0', '1'
+        '-', '-'
       }
 
   # Previous FEN position as array (for move validation)
   - id: fen_position_previous
-    type: std::array<char, 76>
+    type: std::array<char, 71>
 
   # Previous FEN as string (for display and validation)
   - id: fen_position_previous_string
@@ -378,9 +376,9 @@ globals:
 
   # Current FEN position as array
   - id: fen_position_current
-    type: std::array<char, 76>
+    type: std::array<char, 71>
 
-  # History of FEN positions (for threefold repetition detection)
+  # Positions from this game, including the initial position
   - id: fen_position_history
     type: std::vector<std::string>
 
@@ -446,6 +444,12 @@ globals:
 
   # Flag: is a game currently running?
   - id: game_running
+    type: bool
+    initial_value: 'false'
+  - id: game_paused
+    type: bool
+    initial_value: 'false'
+  - id: game_finished
     type: bool
     initial_value: 'false'
 
@@ -514,7 +518,11 @@ globals:
     type: int
     initial_value: '0'
 
-  # Counter for halfmoves or captures (for FEN)
+  - id: fen_fullmove_number
+    type: int
+    initial_value: '1'
+
+  # Consecutive halfmoves without a pawn move or capture (for FEN)
   - id: halfmove_or_capture_counter
     type: int
     initial_value: '0'
@@ -569,15 +577,24 @@ globals:
     type: int
     initial_value: '10'
 
-  # Remaining time for black in seconds
-  - id: time_control_timer_black
-    type: int
-    initial_value: '900'
+  # Remaining time for black in milliseconds
+  - id: clock_black_ms
+    type: uint32_t
+    initial_value: '900000'
 
-  # Remaining time for white in seconds
-  - id: time_control_timer_white
-    type: int
-    initial_value: '900'
+  # Remaining time for white in milliseconds
+  - id: clock_white_ms
+    type: uint32_t
+    initial_value: '900000'
+
+  - id: clock_updated_at
+    type: uint32_t
+    initial_value: '0'
+
+  - id: oled_temporary_white
+    type: std::string
+  - id: oled_temporary_black
+    type: std::string
 
   # Number of white queens on the board (for promotion tracking)
   - id: n_queens_white
@@ -733,6 +750,40 @@ globals:
     type: bool
     initial_value: 'false'
 
+  # Confirmed server moves and the prefix already played on the sensors.
+  - id: lichess_server_moves
+    type: std::vector<std::string>
+  - id: lichess_played_moves
+    type: std::vector<std::string>
+  - id: lichess_snapshot_ready
+    type: bool
+    initial_value: 'false'
+  - id: lichess_resync_required
+    type: bool
+    initial_value: 'false'
+  - id: lichess_restore_before_retry
+    type: bool
+    initial_value: 'false'
+  - id: lichess_pending_move
+    type: std::string
+  - id: lichess_pending_request
+    type: std::string
+  - id: lichess_last_sync_request
+    type: uint32_t
+    initial_value: '0'
+  - id: lichess_pending_wait_at
+    type: uint32_t
+    initial_value: '0'
+  - id: lichess_rechecking_pending
+    type: bool
+    initial_value: 'false'
+  - id: lichess_account_index
+    type: int
+    initial_value: '-1'
+  - id: lichess_challenge_outgoing
+    type: bool
+    initial_value: 'false'
+
   - id: lichess_queue
     type: std::vector<std::string>
     restore_value: no
@@ -791,6 +842,16 @@ interval:
           if (id(lichess_token_main).state == "idle" || id(lichess_token_main).state == "") {
             id(update_lichess_token).execute(true);
           }
+          if (id(lichess_game_running) && id(mqtt_client)->is_connected()) {
+            const uint32_t now = millis();
+            if (!id(lichess_pending_move).empty() && now - id(lichess_pending_wait_at) >= 15000U) {
+              id(lichess_rechecking_pending) = true;
+              id(lichess_pending_wait_at) = now;
+              id(lichess_sync_game).execute(true);
+            } else if (!id(lichess_snapshot_ready) && now - id(lichess_last_sync_request) >= 15000U) {
+              id(lichess_sync_game).execute(true);
+            }
+          }
 
 # -----------------------------------------------------------------------------
 # OLED / display rendering
@@ -806,18 +867,20 @@ display:
     update_interval: 60s
     lambda: |-
       // 0 - menu, 1 - clock, 2 - message
-      if (id(oled_white_acitve_page) == 1) { // clock
+      const auto &temporary = id(oled_temporary_white);
+      const int page = temporary.empty() ? id(oled_white_acitve_page) : 2;
+      if (page == 1) { // clock
 
           std::string time_to_show_w = id(timer_white).state + "|";
-          it.printf(0, 0, id(roboto_30), time_to_show_w.c_str());
+          it.printf(0, 0, id(roboto_30), "%s", time_to_show_w.c_str());
 
           std::string time_to_show_b = id(timer_black).state;
-          it.printf(85, 0, id(roboto_12), time_to_show_b.c_str());
+          it.printf(85, 0, id(roboto_12), "%s", time_to_show_b.c_str());
 
           std::string move_to_show = id(last_move_black);
-          it.printf(85, 18, id(roboto_12), move_to_show.c_str());
+          it.printf(85, 18, id(roboto_12), "%s", move_to_show.c_str());
 
-      } else if (id(oled_white_acitve_page) == 0) { // menu
+      } else if (page == 0) { // menu
 
           const auto display_width = it.get_width();
           const auto display_height = it.get_height();
@@ -825,7 +888,7 @@ display:
 
         } else {  // message
 
-          std::string json_str = id(display_message_white);
+          const auto &json_str = temporary.empty() ? id(display_message_white) : temporary;
           JsonDocument root;
           deserializeJson(root, json_str);
 
@@ -833,12 +896,12 @@ display:
             if (root["n_lines"].as<int>() == 2) {
               std::string line_0 = root["line_0"].as<std::string>();
               std::string line_1 = root["line_1"].as<std::string>();
-              it.printf(0, 0,  id(roboto_12), line_0.c_str());
-              it.printf(0, 18, id(roboto_12), line_1.c_str());
+              it.printf(0, 0,  id(roboto_12), "%s", line_0.c_str());
+              it.printf(0, 18, id(roboto_12), "%s", line_1.c_str());
             }
             if (root["n_lines"].as<int>() == 1) {
               std::string line_0 = root["line_0"].as<std::string>();
-              it.printf(0, 0, id(roboto_24), line_0.c_str());
+              it.printf(0, 0, id(roboto_24), "%s", line_0.c_str());
             }
           }
         }
@@ -853,18 +916,20 @@ display:
     update_interval: 60s
     lambda: |-
       // 0 - menu, 1 - clock, 2 - message
-      if (id(oled_black_acitve_page) == 1) {  // clock
+      const auto &temporary = id(oled_temporary_black);
+      const int page = temporary.empty() ? id(oled_black_acitve_page) : 2;
+      if (page == 1) {  // clock
 
           std::string time_to_show_b = id(timer_black).state + "|";
-          it.printf(0, 0, id(roboto_30), time_to_show_b.c_str());
+          it.printf(0, 0, id(roboto_30), "%s", time_to_show_b.c_str());
 
           std::string time_to_show_w = id(timer_white).state;
-          it.printf(85, 0, id(roboto_12), time_to_show_w.c_str());
+          it.printf(85, 0, id(roboto_12), "%s", time_to_show_w.c_str());
 
           std::string move_to_show = id(last_move_white);
-          it.printf(85, 18, id(roboto_12), move_to_show.c_str());
+          it.printf(85, 18, id(roboto_12), "%s", move_to_show.c_str());
 
-      } else if (id(oled_black_acitve_page) == 0) { // menu
+      } else if (page == 0) { // menu
 
           const auto display_width = it.get_width();
           const auto display_height = it.get_height();
@@ -872,7 +937,7 @@ display:
 
         } else { // message
 
-          std::string json_str = id(display_message_black);
+          const auto &json_str = temporary.empty() ? id(display_message_black) : temporary;
           JsonDocument root;
           deserializeJson(root, json_str);
 
@@ -880,12 +945,12 @@ display:
             if (root["n_lines"].as<int>() == 2) {
               std::string line_0 = root["line_0"].as<std::string>();
               std::string line_1 = root["line_1"].as<std::string>();
-              it.printf(0, 0,  id(roboto_12), line_0.c_str());
-              it.printf(0, 18, id(roboto_12), line_1.c_str());
+              it.printf(0, 0,  id(roboto_12), "%s", line_0.c_str());
+              it.printf(0, 18, id(roboto_12), "%s", line_1.c_str());
             }
             if (root["n_lines"].as<int>() == 1) {
               std::string line_0 = root["line_0"].as<std::string>();
-              it.printf(0, 0, id(roboto_24), line_0.c_str());
+              it.printf(0, 0, id(roboto_24), "%s", line_0.c_str());
             }
           }
         }
@@ -937,10 +1002,8 @@ graphical_display_menu:
                   auto call_4 = id(lichess_seek_rated).make_call();
                   call_4.set_option("rated");
                   call_4.perform();
-                  // delay
-                  delay(1000);
-                  // start lichess game
-                  id(lichess_create_new_game).execute();
+              - delay: 1s
+              - script.execute: lichess_create_new_game
 
         - type: command
           text: !secret chessboard_preset_b
@@ -963,10 +1026,8 @@ graphical_display_menu:
                   auto call_4 = id(lichess_seek_rated).make_call();
                   call_4.set_option("not rated");
                   call_4.perform();
-                  // delay
-                  delay(1000);
-                  // start lichess game
-                  id(lichess_create_new_game).execute();
+              - delay: 1s
+              - script.execute: lichess_create_new_game
 
         - type: command
           text: !secret chessboard_preset_c
@@ -989,30 +1050,29 @@ graphical_display_menu:
                   auto call_4 = id(lichess_seek_rated).make_call();
                   call_4.set_option("not rated");
                   call_4.perform();
-                  // delay
-                  delay(1000);
-                  // start lichess game
-                  id(lichess_create_new_game).execute();
+              - delay: 1s
+              - script.execute: lichess_create_new_game
         - type: command
           text: 'Accept challenge'
           on_value:
             then:
               - lambda: |-
-                  if (id(initial_position_state) == 3 && id(mqtt_client)->is_connected() && id(lichess_challenge_id).length() == 8) {
-                      std::string challenge_json = "{\"type\": \"acceptChallenge\", \"id\": \"" + id(lichess_challenge_id) + "\"}";
-                      id(perform_lichess_api_call).execute("api_call", challenge_json, "");
-                      id(lichess_challenge_id) = "";
+                  const char *warning = nullptr;
+                  if (!id(mqtt_client)->is_connected()) {
+                    warning = "No Lichess connection";
+                  } else if (id(lichess_challenge_id).length() != 8 || id(lichess_challenge_outgoing)) {
+                    warning = "No incoming challenge";
+                  } else if (id(raw_position_current) != id(raw_position_init) || id(lichess_game_running)) {
+                    warning = "Set initial position";
+                  }
+                  if (warning) {
+                    id(beep_long).execute();
+                    id(oled_show_page_temporary_message).execute(
+                        std::string("{\"n_lines\": 2, \"line_0\": \"WARNING\", \"line_1\": \"") +
+                            warning + "\"}", "both", 2000);
                   } else {
-                        id(beep_long).execute();
-                        if (id(mqtt_client)->is_connected()) {
-                          if (id(lichess_challenge_id).length() == 8) {
-                            id(oled_show_page_temporary_message).execute("{\"n_lines\": 2, \"line_0\": \"WARNING\", \"line_1\": \"Set initial position\"}", "both", 2000);
-                          } else {
-                            id(oled_show_page_temporary_message).execute("{\"n_lines\": 2, \"line_0\": \"WARNING\", \"line_1\": \"Not valid id: " + id(lichess_challenge_id) +  "\"}", "both", 2000);
-                          }
-                        } else {
-                          id(oled_show_page_temporary_message).execute("{\"n_lines\": 2, \"line_0\": \"WARNING\", \"line_1\": \"No lichess-api connection\"}", "both", 2000);
-                        }
+                    id(perform_lichess_api_call).execute(
+                        "api_call", "{\"type\": \"acceptChallenge\", \"id\": \"" + id(lichess_challenge_id) + "\"}", "");
                   }
         - type: command
           text: 'Preset: Wait Daily Arena'
@@ -1043,10 +1103,8 @@ graphical_display_menu:
                   auto call_6 = id(lichess_tournament_start).make_call();
                   call_6.set_option("Wait for next");
                   call_6.perform();
-                  // delay
-                  delay(1000);
-                  // start lichess game
-                  id(lichess_arena_join_new_tournament).execute();
+              - delay: 1s
+              - script.execute: lichess_arena_join_new_tournament
 
         - type: command
           text: 'Preset: Join Daily Arena'
@@ -1077,10 +1135,8 @@ graphical_display_menu:
                   auto call_6 = id(lichess_tournament_start).make_call();
                   call_6.set_option("Join now");
                   call_6.perform();
-                  // delay
-                  delay(1000);
-                  // start lichess game
-                  id(lichess_arena_join_new_tournament).execute();
+              - delay: 1s
+              - script.execute: lichess_arena_join_new_tournament
 
         - type: select
           immediate_edit: false
@@ -1159,7 +1215,7 @@ graphical_display_menu:
           on_value:
             then:
               - lambda: |-
-                  id(perform_lichess_api_call).execute("api_call", "{\"type\": \"takeback\", \"parameter\": \"yes\"}", "");
+                  id(perform_lichess_api_call).execute("api_call", "{\"type\": \"takeback\", \"parameter\": true}", "");
                   id(oled_show_page_clock).execute();
               - display_menu.hide:  my_menu
         - type: command
@@ -1168,7 +1224,7 @@ graphical_display_menu:
             then:
               - lambda: |-
                   // force changed state, to be able to call the same request
-                  id(perform_lichess_api_call).execute("api_call", "{\"type\": \"takeback\", \"parameter\": \"no\"}", "");
+                  id(perform_lichess_api_call).execute("api_call", "{\"type\": \"takeback\", \"parameter\": false}", "");
                   id(oled_show_page_clock).execute();
               - display_menu.hide:  my_menu
         - type: command
@@ -1225,6 +1281,11 @@ graphical_display_menu:
       immediate_edit: false
       text: 'Move validator'
       select: chess_move_validator
+    - type: command
+      text: 'Claim repetition draw'
+      on_value:
+        then:
+          - script.execute: claim_repetition_draw
     - type: command
       text: 'Reset game'
       on_value:
@@ -1434,10 +1495,12 @@ binary_sensor:
         - display_menu.show_main:   my_menu
         - display_menu.hide:  my_menu
         - lambda: |-
-            if (id(halfmove_counter) > 0) {
-              // start the clock during a game
-              id(game_running) = true;
-              // the game can be also started by the pause button
+            if (!id(game_finished) && (id(game_paused) || id(game_running))) {
+              if (id(game_paused)) {
+                id(game_paused) = false;
+                id(game_running) = true;
+                id(clock_updated_at) = millis();
+              }
               id(led_update_color_to_move).execute();
               id(oled_show_page_clock).execute();
             } else {
@@ -1489,7 +1552,16 @@ binary_sensor:
               else:
                 - display_menu.show:  my_menu
                 - lambda: |-
-                    id(game_running) = false;
+                    if (id(game_running) && !id(lichess_game_running)) {
+                      id(settle_clock).execute();
+                      if (!id(game_finished)) {
+                        id(game_paused) = true;
+                        id(game_running) = false;
+                        id(move_to_store_flag) = false;
+                        id(reset_validator_flags).execute();
+                        id(raw_position_last_valid) = id(raw_position_previous);
+                      }
+                    }
                     // read hall sensors
                     id(update_all_hall_sensors).execute();
                     // transform voltage to position flags (-1, 0, 1)
@@ -1524,8 +1596,7 @@ select:
     on_value:
       then:
         - lambda: |-
-            // not during the game
-            if (id(halfmove_counter) == 0) {
+            if (!id(game_running) && !id(game_paused) && !id(game_finished) && id(halfmove_counter) == 0) {
               if (x == "Blitz (3+0)") {
                 // Set time control to Blitz (3+0)
                 id(time_control_duration) = 180;
@@ -1572,8 +1643,8 @@ select:
                 id(time_control_increment) = 30;
               }
 
-              id(time_control_timer_black) = id(time_control_duration);
-              id(time_control_timer_white) = id(time_control_duration);
+              id(clock_black_ms) = id(time_control_duration) * 1000U;
+              id(clock_white_ms) = id(time_control_duration) * 1000U;
 
               id(timer_black).update();
               id(timer_white).update();
@@ -2010,8 +2081,7 @@ text_sensor:
     on_value:
       then:
         - lambda: |-
-            id(perform_lichess_api_call).execute("game_id", "{\"game_id\": \"" + x + "\"}", "");
-        - delay: 1s
+            id(lichess_sync_game).execute(false);
     web_server:
       sorting_group_id: sorting_group_lichess
       sorting_weight: 7
@@ -2044,27 +2114,7 @@ text_sensor:
     name: "Timer (white)"
     id: timer_white
     update_interval: never
-    lambda: |-
-      if (id(time_control_timer_white) > 0 ) {
-        int minutes = id(time_control_timer_white) / 60;
-        int seconds = id(time_control_timer_white) % 60;
-        char buffer[6];
-        sprintf(buffer, "%02d:%02d", minutes, seconds);
-        return {buffer};
-      } else {
-        std::string e = "--:--";
-        return e;
-      }
-    on_value:
-      then:
-        - lambda: |-
-            if (x == "--:--") {
-              if (id(game_running)) {
-                id(game_running) = false;
-                id(beep_long).execute();
-              }
-              id(game_result) = "0-1";
-            }
+    lambda: return chessboard_logic::format_clock(id(clock_white_ms));
     web_server:
       sorting_group_id: sorting_group_settings
       sorting_weight: 3
@@ -2072,27 +2122,7 @@ text_sensor:
     name: "Timer (black)"
     id: timer_black
     update_interval: never
-    lambda: |-
-      if (id(time_control_timer_black) > 0 ) {
-        int minutes = id(time_control_timer_black) / 60;
-        int seconds = id(time_control_timer_black) % 60;
-        char buffer[6];
-        sprintf(buffer, "%02d:%02d", minutes, seconds);
-        return {buffer};
-      } else {
-        std::string e = "--:--";
-        return e;
-      }
-    on_value:
-      then:
-        - lambda: |-
-            if (x == "--:--") {
-              if (id(game_running)) {
-                id(game_running) = false;
-                id(beep_long).execute();
-              }
-              id(game_result) = "1-0";
-            }
+    lambda: return chessboard_logic::format_clock(id(clock_black_ms));
     web_server:
       sorting_group_id: sorting_group_settings
       sorting_weight: 4
@@ -2328,6 +2358,12 @@ script:
     mode: single
     then:
       - lambda: |-
+          if (id(lichess_game_running)) {
+            if (!id(lichess_snapshot_ready) || !id(lichess_pending_move).empty()) {
+              id(move_to_store_flag) = false;
+              return;
+            }
+          }
           uint32_t tic = millis();
           // read hall sensors
           id(update_all_hall_sensors).execute();
@@ -2336,6 +2372,13 @@ script:
           tic = millis();
           // transform voltage to position flags (-1, 0, 1)
           id(update_raw_position_current).execute();
+          if (id(lichess_restore_before_retry)) {
+            if (id(raw_position_current) == id(raw_position_previous)) {
+              id(lichess_restore_before_retry) = false;
+              id(lichess_show_next_move).execute(true);
+            }
+            return;
+          }
           // check, if we have new position in comparison to the previous
           id(compare_raw_position).execute();
           // if any changes in position
@@ -2375,10 +2418,10 @@ script:
             if (!id(white_to_move) && id(valid_move)) {
                 id(move_to_store_flag) = true;
             }
-          } else if (id(halfmove_counter) == 0) {
-            // at the begin of the game black can start the clock by button
+          } else if (!id(game_paused) && !id(game_finished) && !id(lichess_game_running) &&
+                     id(halfmove_counter) == 0 && id(raw_position_current) == id(raw_position_init)) {
             id(game_running) = true;
-            // the game can be also started by the pause button
+            id(clock_updated_at) = millis();
             id(led_update_color_to_move).execute();
             // show timer
             id(oled_show_page_clock).execute();
@@ -2395,10 +2438,10 @@ script:
               if (id(white_to_move) && id(valid_move)) {
                 id(move_to_store_flag) = true;
               }
-            // we assume here, initial-position-set is updated by the idle iteration loop
-            } else if (!id(game_running) && id(white_to_move) && !id(lichess_game_running) && id(halfmove_counter) == 0 && id(initial_position_state) == 3) {
-                // if initial position, white can also start the the clock
+            } else if (!id(game_paused) && !id(game_finished) && !id(lichess_game_running) &&
+                       id(halfmove_counter) == 0 && id(raw_position_current) == id(raw_position_init)) {
                 id(game_running) = true;
+                id(clock_updated_at) = millis();
                 // update LEDs
                 id(led_update_color_to_move).execute();
                 // show timer
@@ -2425,7 +2468,7 @@ script:
             id(white_to_move) = !id(white_to_move);
 
             // replace last fen by take back
-            std::memcpy(id(fen_position_current).data(), id(fen_position_previous).data(), sizeof(char)*76);
+            id(fen_position_current) = id(fen_position_previous);
 
             // replace last position by take back
             std::memcpy(id(raw_position_current).data(), id(raw_position_previous).data(), sizeof(int)*64);
@@ -2531,25 +2574,26 @@ script:
 
   # Script: update_timer — helper routine used by the main state machine / UI
   - id: update_timer
-    mode: queued
     then:
       - lambda: |-
-          if ( id(game_running) ) // we are in the game or no pause pressed
-          {
-            if (id(white_to_move)) {
-              if (id(time_control_timer_white) > 0 )
-              {
-                id(time_control_timer_white) -= 1;
-                id(timer_white).update();
-              }
-            } else {
-              if (id(time_control_timer_black) > 0 ) {
-                id(time_control_timer_black) -= 1;
-                id(timer_black).update();
-              }
-            }
-            id(oled_white).update();
-            id(oled_black).update();
+          if (!id(game_running) && !id(lichess_game_running)) return;
+
+          id(settle_clock).execute();
+          id(timer_white).update();
+          id(timer_black).update();
+          id(redraw_displays).execute();
+
+  - id: settle_clock
+    then:
+      - lambda: |-
+          if (!id(game_running) && !id(lichess_game_running)) return;
+          const bool online = id(lichess_game_running);
+          if (online && (!id(lichess_snapshot_ready) || id(lichess_server_moves).size() < 2)) return;
+          const bool white_clock = online ? id(lichess_server_moves).size() % 2 == 0 : id(white_to_move);
+          auto &remaining = white_clock ? id(clock_white_ms) : id(clock_black_ms);
+          chessboard_logic::debit_clock(millis(), id(clock_updated_at), remaining);
+          if (!online && remaining == 0) {
+            id(inform_game_over).execute(white_clock ? "0-1" : "1-0", "Won by time");
           }
 
   # Script: send_telegram_message — helper routine used by the main state machine / UI
@@ -2618,7 +2662,9 @@ script:
           header += "[Variant \"Standard\"]\n";
           header += "[TimeControl \"" + std::to_string(id(time_control_duration)) +
                     "+" + std::to_string(id(time_control_increment)) + "\"]";
-          std::string full_message = header + "\n" + id(pgn_history);
+          header += std::string("\n[Result \"") + (id(game_finished) ? id(game_result) : "*") + "\"]";
+          std::string full_message = header + "\n\n" + id(pgn_history);
+          if (!id(game_finished)) full_message += " *";
           id(full_pgn) = full_message;
 
   # Script: post_game_operation — helper routine used by the main state machine / UI
@@ -2633,6 +2679,7 @@ script:
   - id: initial_position_state_update
     then:
       - lambda: |-
+          if (id(game_paused)) return;
           int initial_position_previous = id(initial_position_state);
           // 0 - non, 1 - black, 2 - white, 3 - both set
           int initial_position_current = 0b11; // 3
@@ -2654,7 +2701,17 @@ script:
             }
           }
 
+          // Both back ranks can be correct while the middle of the board is still occupied.
+          if (initial_position_current == 3 && id(raw_position_current) != id(raw_position_init))
+            initial_position_current = 0;
           id(initial_position_state) = initial_position_current;
+
+          if (id(lichess_game_running)) {
+            if (id(lichess_resync_required) && id(lichess_snapshot_ready) && initial_position_current == 3) {
+              id(lichess_restore_initial_position).execute();
+            }
+            return;
+          }
 
           // do some stuff at changed init - position - state
           if (initial_position_previous != initial_position_current) {
@@ -2667,12 +2724,7 @@ script:
               id(display_message_black) = "{\"n_lines\": 2, \"line_0\": \"Initial position set\", \"line_1\": \"Reseting game ...\"}";
               id(display_message_white) = "{\"n_lines\": 2, \"line_0\": \"Initial position set\", \"line_1\": \"Reseting game ...\"}";
               id(oled_show_page_message).execute();
-              delay(2000);
-              // reset all values
-              id(reset_current_game_values).execute();
-              id(reset_display_message).execute();
-              // if we are in arena, we want to rejoin
-              id(lichess_arena_join_by_id).execute();
+              id(reset_at_initial_position).execute();
             }
 
             // white only: 2
@@ -2700,6 +2752,18 @@ script:
             }
           }
 
+  - id: reset_at_initial_position
+    mode: restart
+    then:
+      - delay: 2s
+      - lambda: |-
+          if (!id(game_running) && !id(game_paused) && !id(lichess_game_running) &&
+              id(raw_position_current) == id(raw_position_init)) {
+            id(reset_current_game_values).execute();
+            id(reset_display_message).execute();
+            id(lichess_arena_join_by_id).execute();
+          }
+
   # Script: reset_current_game_values — helper routine used by the main state machine / UI
   - id: reset_current_game_values
     then:
@@ -2710,16 +2774,26 @@ script:
           id(reset_pgn_values).execute();
           id(white_to_move) = true;
           id(game_running) = false;
+          id(game_paused) = false;
+          id(game_finished) = false;
+          id(game_result).clear();
+          id(oled_show_page_temporary_message).stop();
+          id(oled_temporary_white).clear();
+          id(oled_temporary_black).clear();
           id(lichess_is_my_color_white) = true;
           id(lichess_game_running) = false;
+          id(lichess_reset_sync).execute();
+          id(userdefined_request_id).clear();
+          id(lichess_challenge_id).clear();
+          id(lichess_challenge_outgoing) = false;
           id(move_to_store_flag) = false;
           id(halfmove_counter) = 0;
           id(halfmove_or_capture_counter) = 0;
           id(last_move_white) = "";
           id(last_move_black) = "";
           id(sync_time_control).execute();
-          id(time_control_timer_black) = id(time_control_duration);
-          id(time_control_timer_white) = id(time_control_duration);
+          id(clock_black_ms) = id(time_control_duration) * 1000U;
+          id(clock_white_ms) = id(time_control_duration) * 1000U;
           id(timer_black).update();
           id(timer_white).update();
           id(n_queens_white) = 1;
@@ -2727,7 +2801,7 @@ script:
           id(invalid_move_counter) = -1;
           id(update_lichess_token).execute(false);
           id(lichess_game_id).publish_state(std::string("idle"));
-          id(current_move_uci_lichess) = "-";          
+          id(current_move_uci_lichess).clear();
 
   # Script: reset_display_message — helper routine used by the main state machine / UI
   - id: reset_display_message
@@ -2809,10 +2883,13 @@ script:
   - id: reset_fen_position
     then:
       - lambda: |-
-          std::memcpy(id(fen_position_current).data(), id(fen_position_init).data(), sizeof(char)*76);
-          std::memcpy(id(fen_position_previous).data(), id(fen_position_init).data(), sizeof(char)*76);
+          id(fen_position_current) = id(fen_position_init);
+          id(fen_position_previous) = id(fen_position_init);
           id(fen_position_previous_string) = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
-          id(fen_position_current_string) = "";
+          id(fen_position_current_string).clear();
+          id(fen_position_history) = {chessboard_logic::repetition_key(id(fen_position_previous_string))};
+          id(halfmove_or_capture_counter) = 0;
+          id(fen_fullmove_number) = 1;
           id(update_chess_board).execute();
           id(fen_position_previous_string_sensor).update();
 
@@ -2826,81 +2903,59 @@ script:
   # Script: inform_game_over — helper routine used by the main state machine / UI
   - id: inform_game_over
     parameters:
-      game_result: string
+      result: string
+      reason: string
     then:
       - lambda: |-
-          if (id(game_running)) {
-            // beep
-            id(beep_long).execute();
-            // turn all led's off
-            id(led_all_turn_off).execute();
+          if (id(game_finished)) return;
 
-            bool white_won = (bool)(game_result == "1-0" || id(timer_black).state == "--:--");
-            bool black_won = (bool)(game_result == "0-1" || id(timer_white).state == "--:--");
-            bool draw = (bool)(game_result == "1/2-1/2");
+          id(game_running) = false;
+          id(game_paused) = false;
+          id(game_finished) = true;
+          id(initial_position_state) = 0;
+          id(game_result) = result;
+          id(move_to_store_flag) = false;
+          id(oled_show_page_temporary_message).stop();
+          id(oled_temporary_white).clear();
+          id(oled_temporary_black).clear();
 
-            std::string message_white = "{\"n_lines\": 1, \"line_0\": \"Game finished\"}";
-            std::string message_black = "{\"n_lines\": 1, \"line_0\": \"Game finished\"}";
-
-            if (white_won) {
-              id(led_white_green).execute(); // green
-              id(led_black_red).execute(); // red
-              message_black = "{\"n_lines\": 1, \"line_0\": \"LOST\"}";
-              message_white = "{\"n_lines\": 1, \"line_0\": \"WINNER\"}";
-              id(pgn_history) += " 1-0";
-              if (id(timer_black).state == "--:--") {
-                id(pgn_history) += " {Won by time}";
-              }
-            }
-
-            if (black_won) {
-              id(led_black_green).execute(); // green
-              id(led_white_red).execute(); // red
-              message_black = "{\"n_lines\": 1, \"line_0\": \"WINNER\"}";
-              message_white = "{\"n_lines\": 1, \"line_0\": \"LOST\"}";
-              id(pgn_history) += " 0-1";
-              if (id(timer_white).state == "--:--") {
-                id(pgn_history) += " {Won by time}";
-              }
-            }
-
-            if (draw) {
-              id(led_black_blue).execute(); // blue
-              id(led_white_blue).execute(); // blue
-              message_black = "{\"n_lines\": 1, \"line_0\": \"DRAW\"}";
-              message_white = "{\"n_lines\": 1, \"line_0\": \"DRAW\"}";
-              id(pgn_history) += " 1/2-1/2";
-            }
-
-            // on a lichess game, we have to end the game (abort, mate, draw)
-            if (!id(lichess_game_running) && !white_won && !black_won && !draw) {
-              id(led_black_red).execute(); // red
-              id(led_white_red).execute(); // red
-              message_black = "{\"n_lines\": 1, \"line_0\": \"Aborted\"}";
-              message_white = "{\"n_lines\": 1, \"line_0\": \"Aborted\"}";
-            }
-
-            id(display_message_black) = message_black;
-            id(display_message_white) = message_white;
-            id(oled_show_page_message).execute();
+          id(beep_long).execute();
+          id(led_all_turn_off).execute();
+          std::string white_message = "Aborted";
+          std::string black_message = "Aborted";
+          if (result == "1-0") {
+            id(led_white_green).execute();
+            id(led_black_red).execute();
+            white_message = "WINNER";
+            black_message = "LOST";
+          } else if (result == "0-1") {
+            id(led_white_red).execute();
+            id(led_black_green).execute();
+            white_message = "LOST";
+            black_message = "WINNER";
+          } else if (result == "1/2-1/2") {
+            id(led_white_blue).execute();
+            id(led_black_blue).execute();
+            white_message = black_message = "DRAW";
           }
-      - if:
-          condition:
-            lambda: 'return id(game_running);'
-          then:
-            - delay: 3s
-      - lambda: |-
-          if (id(game_running)) {
-            id(display_message_black) = "{\"n_lines\": 2, \"line_0\": \"Black player\", \"line_1\": \"Set initial position\"}";
-            id(display_message_white) = "{\"n_lines\": 2, \"line_0\": \"White player\", \"line_1\": \"Set initial position\"}";
-            id(oled_show_page_message).execute();
-          }
-      - if:
-          condition:
-            lambda: 'return id(game_running);'
-          then:
-            - delay: 2s
 
+          if (!reason.empty()) id(pgn_history) += " {" + reason + "}";
+          id(pgn_history) += " " + result;
+          id(create_full_pgn).execute();
+          id(pgn_history_1).update();
+          id(pgn_history_2).update();
+          id(pgn_history_3).update();
+          id(pgn_history_4).update();
+          id(pgn_history_5).update();
+          id(pgn_history_6).update();
+          id(pgn_history_7).update();
+          id(pgn_history_8).update();
+          id(pgn_history_9).update();
+
+          id(display_message_white) = "{\"n_lines\": 1, \"line_0\": \"" + white_message + "\"}";
+          id(display_message_black) = "{\"n_lines\": 1, \"line_0\": \"" + black_message + "\"}";
+          id(oled_show_page_message).execute();
+          id(post_game_operation).execute();
 
   # Script: sync_time_control — helper routine used by the main state machine / UI
   - id: sync_time_control
@@ -2939,91 +2994,96 @@ script:
   # Script: store_move — helper routine used by the main state machine / UI
   - id: store_move
     parameters:
-      game_result: string
-    mode: queued
+      result: string
     then:
       - lambda: |-
-          // flag to store ?
-          if (id(move_to_store_flag)) {
-            // store move if valid only
-            if (id(valid_move) && id(game_running)) {
-              // turn off the LED ... we are storing ....
-              id(led_all_turn_off).execute();
+          if (!id(move_to_store_flag)) return;
+          id(move_to_store_flag) = false;
+          if (!id(valid_move) || !id(game_running) || id(game_finished)) return;
 
-              // update fen move, castling, enpassant, move counts
-              id(update_fen_additional_fields).execute();
-
-              // update fen string current to last
-              id(fen_array_to_string).execute();
-
-              // do we have a valid FEN so far ?
-              if (id(fen_position_current_string) != "") {
-
-                // overwrite previous data by current data
-                std::memcpy(id(raw_position_previous).data(), id(raw_position_last_valid).data(), sizeof(int)*64);
-                id(fen_position_previous_string) = id(fen_position_current_string);
-
-                // check three fold repetition for non lichess-games
-                if (!id(lichess_game_running)){
-                  // store fen history
-                  std::string position_fen = id(fen_position_current_string).substr(0, id(fen_position_current_string).find(' '));
-                  id(fen_position_history).push_back(position_fen);
-
-                  int count = 0;
-                  for (auto& f : id(fen_position_history)) {
-                    if (f == position_fen) {
-                      count++;
-                    }
-                  }
-                  if (count >= 3 && game_result == "") {
-                    game_result = "1/2-1/2";
-                  }
-                }
-
-                // replace last fen by current fen
-                std::memcpy(id(fen_position_previous).data(), id(fen_position_current).data(), sizeof(char)*76);
-
-                //update pgn sensors
-                id(update_pgn_history).execute();
-                // update n queens
-                id(update_number_of_queens).execute();
-                // update fen sensor
-                id(fen_position_previous_string_sensor).update();
-
-                // update last move
-                if (id(white_to_move)) {
-                  id(last_move_white) = id(current_move_uci);
-                } else {
-                  id(last_move_black) = id(current_move_uci);
-                }
-
-                // make lichess move
-                id(lichess_make_move).execute();
-
-                // game finished on board ?
-                if (!id(lichess_game_running) && (game_result == "1-0" || game_result == "0-1" || game_result == "1/2-1/2")){
-                  // game over
-                  id(inform_game_over).execute(game_result);
-                  // do some post game operations
-                  id(post_game_operation).execute();
-                  // stop game
-                  id(game_running) = false;
-                } else {
-                  // toggle white_to_move
-                  id(white_to_move) = !id(white_to_move);
-                  // increase coutner of halfmoves
-                  id(halfmove_counter) += 1;
-                  // update timer
-                  id(time_control_add_increment).execute();
-                  // reset flags
-                  id(reset_validator_flags).execute();
-                }
-              }
-              id(valid_move) = false;
-              id(move_to_store_flag) = false;
-              // show clock
-              id(oled_show_page_clock).execute();
+          const bool online = id(lichess_game_running);
+          if (online) {
+            if (!id(lichess_snapshot_ready) || !id(lichess_pending_move).empty()) return;
+            const size_t played = id(lichess_played_moves).size();
+            if (played == id(lichess_server_moves).size()) {
+              id(lichess_make_move).execute();
+              return;
             }
+            if (played > id(lichess_server_moves).size() ||
+                id(lichess_server_moves)[played] != id(current_move_uci)) return;
+          } else {
+            id(settle_clock).execute();
+            if (id(game_finished)) return;
+          }
+
+          const int old_halfmoves = id(halfmove_or_capture_counter);
+          const int old_fullmove = id(fen_fullmove_number);
+          id(update_fen_additional_fields).execute();
+          id(fen_array_to_string).execute();
+          if (id(fen_position_current_string).empty()) {
+            id(halfmove_or_capture_counter) = old_halfmoves;
+            id(fen_fullmove_number) = old_fullmove;
+            id(reset_validator_flags).execute();
+            id(raw_position_last_valid) = id(raw_position_previous);
+            return;
+          }
+
+          id(led_all_turn_off).execute();
+          id(raw_position_previous) = id(raw_position_last_valid);
+          id(fen_position_previous) = id(fen_position_current);
+          id(fen_position_previous_string) = id(fen_position_current_string);
+          id(fen_position_previous_string_sensor).update();
+          id(update_chess_board).execute();
+          id(update_pgn_history).execute();
+          id(last_move_pgn_sensor).update();
+          id(update_number_of_queens).execute();
+
+          if (id(white_to_move)) id(last_move_white) = id(current_move_uci);
+          else id(last_move_black) = id(current_move_uci);
+
+          if (online) {
+            id(lichess_played_moves).push_back(id(current_move_uci));
+          } else {
+            auto &history = id(fen_position_history);
+            if (id(halfmove_or_capture_counter) == 0) history.clear();
+            history.push_back(chessboard_logic::repetition_key(id(fen_position_previous_string)));
+            if (result.empty() && std::count(history.begin(), history.end(), history.back()) >= 5) {
+              result = "1/2-1/2";
+            }
+          }
+
+          const bool finished = !online && !result.empty();
+          // Increments belong to the side that just played, before handing over the clock.
+          if (!online && !finished) {
+            auto &clock = id(white_to_move) ? id(clock_white_ms) : id(clock_black_ms);
+            clock += id(time_control_increment) * 1000U;
+            id(clock_updated_at) = millis();
+          }
+          id(white_to_move) = !id(white_to_move);
+          ++id(halfmove_counter);
+          id(reset_validator_flags).execute();
+
+          if (finished) {
+            id(inform_game_over).execute(result, "");
+            return;
+          }
+          id(timer_white).update();
+          id(timer_black).update();
+          id(oled_show_page_clock).execute();
+          if (online) id(lichess_show_next_move).execute(false);
+
+  - id: claim_repetition_draw
+    then:
+      - lambda: |-
+          if (id(lichess_game_running) || id(game_finished) ||
+              (!id(game_running) && !id(game_paused))) return;
+          const auto &history = id(fen_position_history);
+          if (!history.empty() && std::count(history.begin(), history.end(), history.back()) >= 3) {
+            id(settle_clock).execute();
+            id(inform_game_over).execute("1/2-1/2", "Draw by repetition");
+          } else {
+            id(oled_show_page_temporary_message).execute(
+                "{\"n_lines\": 1, \"line_0\": \"No repetition draw\"}", "both", 1500);
           }
 
   # Script: update_number_of_queens — helper routine used by the main state machine / UI
@@ -3040,7 +3100,7 @@ script:
           }
           // decrease number of queens
           if (id(current_move_type) == "TAKE" && id(current_move_to) > -1 ) {
-            char fen_name_to = id(fen_position_previous)[id(current_move_to)];
+            char fen_name_to = id(target_piece);
             if (fen_name_to == 'q') {
               id(n_queens_black) -= 1;
             }
@@ -3049,51 +3109,25 @@ script:
             }
           }
 
-  # Script: time_control_add_increment — helper routine used by the main state machine / UI
-  - id: time_control_add_increment
-    then:
-      - lambda: |-
-          if (!id(lichess_game_running)) {
-            if (id(white_to_move)){
-              id(time_control_timer_white) += id(time_control_increment);
-            } else {
-              id(time_control_timer_black) += id(time_control_increment);
-            }
-          }
-
   # Script: update_uci_notation — helper routine used by the main state machine / UI
   - id: update_uci_notation
     then:
       - lambda: |-
-          if (id(current_move_to) > -1 && id(current_move_from) > -1) {
-            // create uci move for lichess
-            std::string field_name_from = id(chess_field_names)[id(current_move_from)];
-            std::string field_name_to = id(chess_field_names)[id(current_move_to)];
-            char fen_name_from = id(fen_position_previous)[id(current_move_from)];
-            std::string uci_move = field_name_from + field_name_to;
+          const int from = id(current_move_from);
+          const int to = id(current_move_to);
+          if (from < 0 || from >= 64 || to < 0 || to >= 64) return;
+          std::string move = id(chess_field_names)[from] + id(chess_field_names)[to];
 
-            // we have to add promotion to UCI
-            bool move_or_take = (bool)(id(current_move_type) == "MOVE" ||  id(current_move_type) == "TAKE");
-            bool promotion_move = (bool)(fen_name_from  == 'P' || fen_name_from  == 'p' );
-            if (move_or_take && promotion_move) {
-
-              // white
-              if (id(white_to_move) && (field_name_to.find('8') != std::string::npos)) {
-                // add promotion piece to uci notation
-                uci_move += id(default_pawn_promotion_to);
-                std::transform(uci_move.begin(), uci_move.end(), uci_move.begin(), ::tolower);
-              }
-
-              // black
-              if (!id(white_to_move) && (field_name_to.find('1') != std::string::npos)) {
-                // add promotion piece to uci notation
-                uci_move += id(default_pawn_promotion_to);
-                std::transform(uci_move.begin(), uci_move.end(), uci_move.begin(), ::tolower);
-              }
+          const char piece = id(fen_position_previous)[from];
+          if ((piece == 'P' && to < 8) || (piece == 'p' && to >= 56)) {
+            const auto &expected = id(current_move_uci_lichess);
+            if (id(lichess_game_running) && expected.size() == 5 && expected.compare(0, 4, move) == 0) {
+              move += expected[4];
+            } else {
+              move += static_cast<char>(std::tolower(id(default_pawn_promotion_to).front()));
             }
-
-            id(current_move_uci) = uci_move;
           }
+          id(current_move_uci) = move;
 
   # Script: fen_array_to_string — helper routine used by the main state machine / UI
   - id: fen_array_to_string
@@ -3152,22 +3186,8 @@ script:
             }
 
 
-            // half move since last take (idx 71 and 72)
-            raw_fen += " ";
-            if (id(fen_position_current)[71] != '0') {
-              raw_fen += id(fen_position_current)[71];
-            }
-            raw_fen += id(fen_position_current)[72];
-
-            // full move (idx 73, 74 and 75)
-            raw_fen += " ";
-            if (id(fen_position_current)[73] != '0') {
-              raw_fen += id(fen_position_current)[73];
-            }
-            if (id(fen_position_current)[74] != '0') {
-              raw_fen += id(fen_position_current)[74];
-            }
-            raw_fen += id(fen_position_current)[75];
+            raw_fen += " " + std::to_string(id(halfmove_or_capture_counter));
+            raw_fen += " " + std::to_string(id(fen_fullmove_number));
 
             // let us check the fen
             chess_validator::TableState table_state;
@@ -3203,7 +3223,9 @@ script:
                   id(move_to_store_flag) = false;
                   std::string fen_string = ", FEN = " + id(fen_position_previous_string) + ", MOVE: " + new_uci;
                   std::string invalid_reason = "";
-                  switch(invalid){
+                  switch (invalid) {
+                      case chess_validator::VALID:
+                          break;
                       case chess_validator::INVALID_FEN_STRING:
                           ESP_LOGW("Validator", "Invalid move... reason: INVALID_FEN_STRING %s",  fen_string.c_str() );
                           invalid_reason = "INVALID_FEN_STRING";
@@ -3263,11 +3285,8 @@ script:
                       } else {
                         id(game_result) = "0-1";
                       }
-                  }
-                  // draw ?
-                  chess_validator::DRAW_REASON   draw  = chess_validator::get_draw_reason(&new_table_state);
-                  if (draw != chess_validator::DRAW_REASON::NO_DRAW) {
-                      id(game_result) = "1/2-1/2";
+                  } else if (chess_validator::get_draw_reason(&new_table_state) != chess_validator::DRAW_REASON::NO_DRAW) {
+                    id(game_result) = "1/2-1/2";
                   }
                   valid_check = true;
               }
@@ -3354,7 +3373,7 @@ script:
           id(last_move_pgn_additional) = "";
 
           // we have to reset FEN, to allow move correction
-          std::memcpy(id(fen_position_current).data(), id(fen_position_previous).data(), sizeof(char)*76);
+          id(fen_position_current) = id(fen_position_previous);
 
   # Script: move_validator — helper routine used by the main state machine / UI
   - id: move_validator
@@ -3365,28 +3384,30 @@ script:
 
             // reset flags
             id(reset_validator_flags).execute();
+            if (id(lichess_game_running) && id(current_move_uci_lichess).empty() &&
+                !id(lichess_opponent_at_board) && id(white_to_move) != id(lichess_is_my_color_white)) return;
 
-            // flag if lichess game and opponent to move
-            bool lichess_opponents_move =  id(lichess_game_running) && !id(lichess_opponent_at_board) && (id(white_to_move) && !id(lichess_is_my_color_white) || !id(white_to_move) && id(lichess_is_my_color_white));
+            const bool replaying_lichess_move = id(lichess_game_running) &&
+                                                !id(current_move_uci_lichess).empty();
             // Update from / to indexes
             if (id(differences_n_pieces) == 0 && id(differences_n_white_pieces) == 0 && id(differences_n_black_pieces) == 0) { // move or castling
               // MOVE
               if (id(differences_sum_abs) == 2 && id(differences_sum) == 0 && id(differences_n_changes) == 2 ) {
-                id(validate_move).execute(lichess_opponents_move);
+                id(validate_move).execute(replaying_lichess_move);
               } else {
                 // CASTLING
                 if (id(differences_sum_abs) == 4 && id(differences_sum) == 0 && id(differences_n_changes) == 4 ) {
-                  id(validate_castling).execute(lichess_opponents_move);
+                  id(validate_castling).execute(replaying_lichess_move);
                 }
               }
             } else if (id(differences_n_pieces) == 1 && ((id(differences_n_white_pieces) == 1 && id(differences_n_black_pieces) == 0) || (id(differences_n_white_pieces) == 0 && id(differences_n_black_pieces) == 1))) { // take or enpassant
               // TAKE
               if (id(differences_sum_abs) == 3 && id(differences_sum) == 1 && id(differences_n_changes) == 2 ) {
-                id(validate_take).execute(lichess_opponents_move);
+                id(validate_take).execute(replaying_lichess_move);
               } else {
                 // EN PASSANT
                 if (id(differences_sum_abs) == 3 && id(differences_sum) == 1 && id(differences_n_changes) == 3 ) {
-                  id(validate_enpassant).execute(lichess_opponents_move);
+                  id(validate_enpassant).execute(replaying_lichess_move);
                 }
               }
             }
@@ -3410,25 +3431,15 @@ script:
 
             }
 
-            // LICHESS MOVE
-            if (lichess_opponents_move && id(valid_move)) {
-              //delay(100); // do small break
-              // press "finished-button" for the opponent
-              if (id(lichess_is_my_color_white)) {
-                id(button_black_finished_script).execute();
-              } else {
-                id(button_white_finished_script).execute();
-              }
+            // Confirm a server move as soon as the physical board matches it.
+            if (replaying_lichess_move && id(valid_move)) {
+              id(move_to_store_flag) = true;
             }
 
             // ON SETTING START POSITION?
-            if (id(game_running) && (id(differences_n_pieces) < -2 || id(differences_n_changes) > 6 || id(differences_n_pieces) > 4)) { // added three and more pieces to board or moved more than 3 pieces at once
+            if (!id(lichess_game_running) && id(game_running) && (id(differences_n_pieces) < -2 || id(differences_n_changes) > 6 || id(differences_n_pieces) > 4)) { // added three and more pieces to board or moved more than 3 pieces at once
               // inform game is aborted
-              id(inform_game_over).execute(id(game_result));
-              // we stop the game and send png
-              id(post_game_operation).execute();
-              // abort the current game
-              id(game_running) = false;
+              id(inform_game_over).execute("*", "Board reset");
             }
           }
 
@@ -3450,7 +3461,7 @@ script:
   # Script: validate_move — helper routine used by the main state machine / UI
   - id: validate_move
     parameters:
-      lichess_opponents_move: bool
+      replaying_lichess_move: bool
     then:
       - lambda: |-
           int from = -1;
@@ -3526,7 +3537,7 @@ script:
                 // prepare uci notation
                 id(update_uci_notation).execute();
                 // validate move
-                if (!lichess_opponents_move) {
+                if (!replaying_lichess_move) {
                   // check if move is legal
                   id(check_chess_rules).execute();
                 } else {
@@ -3543,7 +3554,7 @@ script:
               id(fen_position_current)[to] = id(fen_position_previous)[from];
               id(fen_position_current)[from] = '0';
 
-              id(update_chess_board).execute();
+              if (!id(lichess_game_running)) id(update_chess_board).execute();
 
               // run pgn move extractor
               id(update_pgn).execute();
@@ -3553,7 +3564,7 @@ script:
   # Script: validate_take — helper routine used by the main state machine / UI
   - id: validate_take
     parameters:
-      lichess_opponents_move: bool
+      replaying_lichess_move: bool
     then:
       - lambda: |-
           int from = -1;
@@ -3583,7 +3594,7 @@ script:
               // prepare uci notation
               id(update_uci_notation).execute();
               // validate move
-              if (!lichess_opponents_move) {
+              if (!replaying_lichess_move) {
                 // check if move is legal
                 id(check_chess_rules).execute();
               } else {
@@ -3598,7 +3609,7 @@ script:
               id(fen_position_current)[to] = id(fen_position_previous)[from];
               id(fen_position_current)[from] = '0';
 
-              id(update_chess_board).execute();
+              if (!id(lichess_game_running)) id(update_chess_board).execute();
 
               // run pgn move extractor
               id(update_pgn).execute();
@@ -3608,7 +3619,7 @@ script:
   # Script: validate_castling — helper routine used by the main state machine / UI
   - id: validate_castling
     parameters:
-      lichess_opponents_move: bool
+      replaying_lichess_move: bool
     then:
       - lambda: |-
           int from_k = -1;
@@ -3650,7 +3661,8 @@ script:
           }
 
           // update global variables
-          if (from_k > -1 && to_k > -1) {
+          if (from_k > -1 && to_k > -1 &&
+              chessboard_logic::matches_castling(id(raw_position_differences), from_k, to_k, from_r, to_r)) {
 
             // store moved piece (we expect king)
             id(moved_piece) = id(fen_position_previous)[from_k];
@@ -3666,7 +3678,7 @@ script:
               id(update_uci_notation).execute();
 
               // validate move
-              if (!lichess_opponents_move) {
+              if (!replaying_lichess_move) {
                 // check if move is legal
                 id(check_chess_rules).execute();
               } else {
@@ -3688,7 +3700,7 @@ script:
               id(fen_position_current)[to_r] = id(fen_position_previous)[from_r];
               id(fen_position_current)[from_r] = '0';
 
-              id(update_chess_board).execute();
+              if (!id(lichess_game_running)) id(update_chess_board).execute();
 
               // run pgn move extractor
               id(update_pgn).execute();
@@ -3698,7 +3710,7 @@ script:
   # Script: validate_enpassant — helper routine used by the main state machine / UI
   - id: validate_enpassant
     parameters:
-      lichess_opponents_move: bool
+      replaying_lichess_move: bool
     then:
       - lambda: |-
           int from = -1;
@@ -3708,10 +3720,10 @@ script:
           auto it_from = std::find(id(raw_position_differences).begin(), id(raw_position_differences).end(), -1);
           if (it_from != id(raw_position_differences).end()) {
               from = std::distance(id(raw_position_differences).begin(), it_from);
-              if (id(raw_position_differences)[from - 1] == 1) {
+              if (from % 8 > 0 && id(raw_position_differences)[from - 1] == 1) {
                 from_opponent = from - 1;
               }
-              if (id(raw_position_differences)[from + 1] == 1) {
+              if (from % 8 < 7 && id(raw_position_differences)[from + 1] == 1) {
                 from_opponent = from + 1;
               }
 
@@ -3746,7 +3758,7 @@ script:
             id(update_uci_notation).execute();
 
             // validate move
-            if (!lichess_opponents_move) {
+            if (!replaying_lichess_move) {
               // check if move is legal
               id(check_chess_rules).execute();
             } else {
@@ -3762,7 +3774,7 @@ script:
               id(fen_position_current)[from] = '0';
               id(fen_position_current)[from_opponent] = '0';
 
-              id(update_chess_board).execute();
+              if (!id(lichess_game_running)) id(update_chess_board).execute();
 
               // run pgn move extractor
               id(update_pgn).execute();
@@ -3821,37 +3833,20 @@ script:
             id(fen_position_current)[70] = '-';
           }
 
-          // update fen capture counters (idx 71 and 72)
+          if (id(target_piece) == 'R') {
+            if (id(current_move_to) == 63) id(fen_position_current)[65] = '-';
+            if (id(current_move_to) == 56) id(fen_position_current)[66] = '-';
+          } else if (id(target_piece) == 'r') {
+            if (id(current_move_to) == 7) id(fen_position_current)[67] = '-';
+            if (id(current_move_to) == 0) id(fen_position_current)[68] = '-';
+          }
+
           if (id(current_move_type) == "TAKE" || id(moved_piece) == 'p' || id(moved_piece) == 'P') {
             id(halfmove_or_capture_counter) = 0;
           } else {
-            id(halfmove_or_capture_counter) += 1;
+            ++id(halfmove_or_capture_counter);
           }
-          std::string count_capture = std::to_string(id(halfmove_or_capture_counter));
-          if (count_capture.length() == 2) {
-            id(fen_position_current)[71] = count_capture.at(0);
-            id(fen_position_current)[72] = count_capture.at(1);
-          } else {
-            id(fen_position_current)[71] = '0';
-            id(fen_position_current)[72] = count_capture.at(0);
-          }
-
-          // update fen move counter (idx 73,74 and 75)
-          std::string count_move = id(white_to_move) ? std::to_string((int)(id(halfmove_counter) / 2.) + 1) : std::to_string((int)(id(halfmove_counter) / 2.) + 2);
-          if (count_move.length() == 3) {
-            id(fen_position_current)[73] = count_move.at(0);
-            id(fen_position_current)[74] = count_move.at(1);
-            id(fen_position_current)[75] = count_move.at(2);
-          } else if (count_move.length() == 2) {
-            id(fen_position_current)[73] = '0';
-            id(fen_position_current)[74] = count_move.at(0);
-            id(fen_position_current)[75] = count_move.at(1);
-          } else {
-            id(fen_position_current)[73] = '0';
-            id(fen_position_current)[74] = '0';
-            id(fen_position_current)[75] = count_move.at(0);
-          }
-
+          id(fen_fullmove_number) = id(halfmove_counter) / 2 + (id(white_to_move) ? 1 : 2);
 
   # Script: update_pgn — helper routine used by the main state machine / UI
   - id: update_pgn
@@ -3898,24 +3893,12 @@ script:
                 }
               }
 
-              // PAWN PROMOTION
-              // for move and take by a pawn we have to check the promotion
-              if (p_move ) {
-                // white
-                if (id(white_to_move) && (id(chess_field_names)[id(current_move_to)].find('8') != std::string::npos)) {
-                  // add promotion piece
-                  pgn_move += "=" + id(default_pawn_promotion_to);
-                  // update fen by promoted piece
-                  id(fen_position_current)[id(current_move_to)] = id(default_pawn_promotion_to).at(0);
-                }
-                // black
-                if (!id(white_to_move) && (id(chess_field_names)[id(current_move_to)].find('1') != std::string::npos)) {
-
-                  // add promotion piece
-                  pgn_move += "=" + id(default_pawn_promotion_to);
-                  // update fen by promoted piece (for black we have to lower it)
-                  id(fen_position_current)[id(current_move_to)] = (char)tolower(id(default_pawn_promotion_to).at(0));
-                }
+              if (p_move && id(current_move_uci).size() == 5) {
+                const char piece = id(current_move_uci)[4];
+                const char upper = static_cast<char>(std::toupper(piece));
+                pgn_move += '=';
+                pgn_move += upper;
+                id(fen_position_current)[id(current_move_to)] = id(white_to_move) ? upper : piece;
               }
             }
 
@@ -3931,7 +3914,7 @@ script:
             pgn_move +=  id(last_move_pgn_additional);
 
             id(last_move_pgn) = pgn_move;
-            id(last_move_pgn_sensor).update();
+            if (!id(lichess_game_running)) id(last_move_pgn_sensor).update();
 
   # Script: compare_raw_position — helper routine used by the main state machine / UI
   - id: compare_raw_position
@@ -4142,7 +4125,13 @@ script:
           if (id(mqtt_client)->is_connected()) {            
             // deserialize json
             JsonDocument root;
-            deserializeJson(root, json_input);
+            if (deserializeJson(root, json_input)) {
+              ESP_LOGW("MQTT", "Invalid JSON for %s", api_endpoint.c_str());
+              return;
+            }
+            if (api_endpoint == "api_call" && id(lichess_game_running)) {
+              root["game_id"] = id(lichess_game_id).state;
+            }
             // calcualte id
             if (request_id == "") {
               id(create_request_id).execute(false);            
@@ -4157,7 +4146,7 @@ script:
             // publish the extended json
             id(mqtt_client).publish(topic, json_input_with_request_id);
           } else {
-            ESP_LOGE("MQTT", "Publish of the MQTT-Message on %s failed: %s", api_endpoint.c_str(), json_input.c_str() );
+            ESP_LOGW("MQTT", "Publish failed for %s", api_endpoint.c_str());
           }
 
   # Script: check_opponent_otb_select — helper routine used by the main state machine / UI
@@ -4295,22 +4284,253 @@ script:
   - id: lichess_make_move
     then:
       - lambda: |-
-          if (id(current_move_uci) != "") {
-            // do lichess calls and updates
-            if (id(lichess_game_running) ) {
-              // let lichess know about my move
-              if( (id(white_to_move) && id(lichess_is_my_color_white)) || (!id(white_to_move) && !id(lichess_is_my_color_white))) {
-                std::string move_body = "{\"type\": \"makeMove\", \"move\": \"" + id(current_move_uci) + "\"}";
-                // send the move to lichess
-                id(perform_lichess_api_call).execute("api_call", move_body, "");
-              } else if( id(lichess_opponent_at_board)) {
-                // switch to oppoents token
-                std::string move_body_opponent = "{\"type\": \"makeMoveOpponent\", \"move\": \"" + id(current_move_uci) + "\"}";
-                // make a move for the opponent
-                id(perform_lichess_api_call).execute("api_call", move_body_opponent, "");
-              }
+          const bool my_turn = id(white_to_move) == id(lichess_is_my_color_white);
+          const auto &move = id(current_move_uci);
+          const auto &game_id = id(lichess_game_id).state;
+          if ((!my_turn && !id(lichess_opponent_at_board)) ||
+              !chessboard_logic::is_uci_move(move) || game_id.length() != 8) return;
+          if (!id(mqtt_client)->is_connected()) {
+            id(lichess_snapshot_ready) = false;
+            return;
+          }
+
+          id(create_request_id).execute(false);
+          JsonDocument command;
+          command["type"] = my_turn ? "makeMove" : "makeMoveOpponent";
+          command["move"] = move;
+          command["game_id"] = game_id;
+          command["request_id"] = id(current_request_id);
+          std::string payload;
+          serializeJson(command, payload);
+          if (!id(mqtt_client)->publish("chessboard/api_call", payload)) {
+            id(lichess_reject_move).execute();
+            return;
+          }
+          id(lichess_pending_move) = move;
+          id(lichess_pending_request) = id(current_request_id);
+          id(lichess_pending_wait_at) = millis();
+          id(lichess_rechecking_pending) = false;
+
+  - id: lichess_sync_game
+    parameters:
+      refresh: bool
+    then:
+      - lambda: |-
+          if (!id(mqtt_client)->is_connected()) return;
+          JsonDocument request;
+          const auto &game_id = id(lichess_game_id).state;
+          request["game_id"] = game_id.length() == 8 ? game_id : "idle";
+          if (refresh) request["refresh"] = true;
+          std::string payload;
+          serializeJson(request, payload);
+          id(lichess_last_sync_request) = millis();
+          id(mqtt_client)->publish("chessboard/game_id", payload);
+
+  - id: lichess_reset_sync
+    then:
+      - lambda: |-
+          id(lichess_claim_after_delay).stop();
+          id(lichess_server_moves).clear();
+          id(lichess_played_moves).clear();
+          id(current_move_uci_lichess).clear();
+          id(lichess_pending_move).clear();
+          id(lichess_pending_request).clear();
+          id(lichess_snapshot_ready) = false;
+          id(lichess_resync_required) = false;
+          id(lichess_restore_before_retry) = false;
+          id(lichess_rechecking_pending) = false;
+
+  - id: lichess_reject_move
+    then:
+      - lambda: |-
+          id(lichess_pending_move).clear();
+          id(lichess_pending_request).clear();
+          id(lichess_rechecking_pending) = false;
+          id(lichess_restore_before_retry) = true;
+          id(move_to_store_flag) = false;
+          id(reset_validator_flags).execute();
+          id(raw_position_last_valid) = id(raw_position_previous);
+          id(display_message_white) = "{\"n_lines\": 2, \"line_0\": \"Move not confirmed\", \"line_1\": \"Restore last position\"}";
+          id(display_message_black) = id(display_message_white);
+          id(oled_show_page_message).execute();
+
+  - id: lichess_restore_initial_position
+    then:
+      - lambda: |-
+          id(reset_fen_position).execute();
+          id(reset_raw_position).execute();
+          id(reset_pgn_values).execute();
+          id(reset_validator_flags).execute();
+          id(white_to_move) = true;
+          id(game_result).clear();
+          id(halfmove_counter) = 0;
+          id(n_queens_white) = 1;
+          id(n_queens_black) = 1;
+          id(last_move_white).clear();
+          id(last_move_black).clear();
+          id(move_to_store_flag) = false;
+          id(invalid_move_counter) = -1;
+          id(initial_position_state) = 3;
+          id(lichess_played_moves).clear();
+          id(lichess_resync_required) = false;
+          id(lichess_restore_before_retry) = false;
+          id(settle_clock).execute();
+          id(game_running) = true;
+          id(clock_updated_at) = millis();
+          id(lichess_show_next_move).execute(true);
+
+  - id: lichess_show_next_move
+    parameters:
+      force: bool
+    then:
+      - lambda: |-
+          if (id(lichess_resync_required) || id(lichess_restore_before_retry)) return;
+          const size_t played = id(lichess_played_moves).size();
+          const auto &confirmed = id(lichess_server_moves);
+          const std::string next = played < confirmed.size() ? confirmed[played] : "";
+          const bool changed = next != id(current_move_uci_lichess);
+          id(current_move_uci_lichess) = next;
+          if (next.empty()) {
+            if (changed || force) id(oled_show_page_clock).execute();
+            return;
+          }
+          if (!changed && !force) return;
+          if (changed && id(lichess_pending_move).empty()) {
+            id(move_to_store_flag) = false;
+            id(reset_validator_flags).execute();
+            id(raw_position_last_valid) = id(raw_position_previous);
+          }
+
+          const std::string message = "{\"n_lines\": 2, \"line_0\": \"Play on board\", \"line_1\": \"" + next + "\"}";
+          if (id(lichess_is_my_color_white) || id(lichess_opponent_at_board)) {
+            id(display_message_white) = message;
+            id(oled_white_acitve_page) = 2;
+          }
+          if (!id(lichess_is_my_color_white) || id(lichess_opponent_at_board)) {
+            id(display_message_black) = message;
+            id(oled_black_acitve_page) = 2;
+          }
+          id(beep_short).execute();
+          id(redraw_displays).execute();
+
+  - id: lichess_finish_game
+    parameters:
+      game_id: string
+      result: string
+      reason: string
+    then:
+      - lambda: |-
+          if (!id(lichess_game_running) || game_id != id(lichess_game_id).state) return;
+          id(inform_game_over).execute(result, reason);
+          id(lichess_game_running) = false;
+          id(lichess_reset_sync).execute();
+          id(lichess_game_id).publish_state("idle");
+          id(lichess_arena_withdraw_by_id).execute();
+
+  - id: lichess_finish_from_event
+    mode: restart
+    parameters:
+      game_id: string
+      result: string
+      reason: string
+    then:
+      # Prefer the board stream, which can still confirm the final pending move.
+      - delay: 2s
+      - script.execute:
+          id: lichess_finish_game
+          game_id: !lambda return game_id;
+          result: !lambda return result;
+          reason: !lambda return reason;
+
+  - id: lichess_claim_after_delay
+    mode: restart
+    parameters:
+      game_id: string
+    then:
+      - delay: 1s
+      - lambda: |-
+          if (id(lichess_game_running) && game_id == id(lichess_game_id).state) {
+            id(perform_lichess_api_call).execute("api_call", "{\"type\": \"claim-victory\"}", "");
+          }
+
+  - id: lichess_apply_state
+    parameters:
+      state_json: string
+    then:
+      - lambda: |-
+          JsonDocument state;
+          if (deserializeJson(state, state_json)) return;
+          const std::string game_id = state["id"].as<std::string>();
+          const std::string status = state["state"].as<std::string>();
+          if (!id(lichess_game_running) || game_id != id(lichess_game_id).state ||
+              status.empty() || !state["moves"].is<const char *>()) return;
+
+          std::vector<std::string> confirmed;
+          if (!chessboard_logic::parse_move_history(state["moves"].as<const char *>(), confirmed)) return;
+          const bool was_ready = id(lichess_snapshot_ready);
+          id(lichess_snapshot_ready) = status != "created";
+          const bool terminal = status != "started" && status != "created";
+          const bool full = state["type"].as<std::string>() == "gameFull";
+
+          id(settle_clock).execute();
+          if (state["wtime_ms"].is<uint32_t>()) id(clock_white_ms) = state["wtime_ms"].as<uint32_t>();
+          if (state["btime_ms"].is<uint32_t>()) id(clock_black_ms) = state["btime_ms"].as<uint32_t>();
+          id(clock_updated_at) = millis();
+          id(timer_white).update();
+          id(timer_black).update();
+
+          const auto &played = id(lichess_played_moves);
+          const size_t next_index = played.size();
+          const bool aligned = chessboard_logic::is_move_history_prefix(played, confirmed);
+          id(lichess_server_moves).swap(confirmed);
+          const auto &server_moves = id(lichess_server_moves);
+
+          if (!aligned && !terminal) {
+            id(lichess_resync_required) = true;
+            id(lichess_restore_before_retry) = false;
+            id(lichess_pending_move).clear();
+            id(lichess_pending_request).clear();
+            id(lichess_rechecking_pending) = false;
+            id(current_move_uci_lichess).clear();
+            id(move_to_store_flag) = false;
+            id(game_running) = false;
+            id(display_message_white) = "{\"n_lines\": 2, \"line_0\": \"Sync with Lichess\", \"line_1\": \"Set initial position\"}";
+            id(display_message_black) = id(display_message_white);
+            id(oled_show_page_message).execute();
+            return;
+          }
+
+          if (aligned && !id(lichess_pending_move).empty()) {
+            if (next_index < server_moves.size() && server_moves[next_index] == id(lichess_pending_move)) {
+              id(lichess_pending_move).clear();
+              id(lichess_pending_request).clear();
+              id(lichess_rechecking_pending) = false;
+              id(move_to_store_flag) = true;
+              id(store_move).execute("");
+            } else if (next_index < server_moves.size() || (full && id(lichess_rechecking_pending))) {
+              id(lichess_reject_move).execute();
             }
           }
+
+          if (terminal) {
+            const std::string winner = state["win"].as<std::string>();
+            const std::string result = chessboard_logic::lichess_result(winner, status);
+            const std::string reason = chessboard_logic::lichess_time_result(result, status);
+            id(lichess_finish_game).execute(game_id, result, reason);
+            return;
+          }
+
+          id(lichess_show_next_move).execute(!was_ready && server_moves.empty());
+          const bool white = id(lichess_is_my_color_white);
+          if (state[white ? "bdraw" : "wdraw"].as<int>() == 1) {
+            id(beep_long).execute();
+            id(oled_show_page_temporary_message).execute("{\"n_lines\": 1, \"line_0\": \"DRAW?\"}", "otb", 2000);
+          }
+          if (state[white ? "bback" : "wback"].as<int>() == 1) {
+            id(beep_long).execute();
+            id(oled_show_page_temporary_message).execute("{\"n_lines\": 1, \"line_0\": \"Takeback?\"}", "otb", 2000);
+          }
+          id(redraw_displays).execute();
 
   # Script: update_lichess_token — helper routine used by the main state machine / UI
   - id: update_lichess_token
@@ -4358,10 +4578,15 @@ script:
             id(chessboard_token_opponent) = "idle";
           }
 
-          // if token has changed, we have to reset the game stream
-          if (previous_token_main != id(chessboard_token_current)) {
-            id(lichess_game_id).publish_state("idle");
+          const int selected_account = static_cast<int>(*account_index);
+          if (id(lichess_account_index) != -1 && id(lichess_account_index) != selected_account) {
+            if (id(lichess_game_running)) {
+              id(lichess_finish_game).execute(id(lichess_game_id).state, "*", "Account changed");
+            } else {
+              id(lichess_game_id).publish_state("idle");
+            }
           }
+          id(lichess_account_index) = selected_account;
 
           // encrypt token
           id(encrypt_message).execute(id(chessboard_token_opponent));
@@ -4387,10 +4612,11 @@ script:
           id(update_raw_position_current).execute();
           id(initial_position_state_update).execute();
           // not during the gave
-          if (id(initial_position_state) == 3 && id(mqtt_client)->is_connected()) {
-            
-            // stop timer, if running
+          if (id(raw_position_current) == id(raw_position_init) && !id(lichess_game_running) &&
+              id(mqtt_client)->is_connected()) {
+            id(settle_clock).execute();
             id(game_running) = false;
+            id(game_paused) = false;
             // we try to close board stream events, if running
             id(lichess_game_id).publish_state("idle");
 
@@ -4424,16 +4650,7 @@ script:
             std::string json_string;
             serializeJson(root, json_string);
 
-            // just for better representation in web-server
-            std::string search = ",";
-            std::string replace = ", ";
-            size_t pos = 0;
-            while ((pos = json_string.find(search, pos)) != std::string::npos) {
-                json_string.replace(pos, search.length(), replace);
-                pos += replace.length();
-            }
-
-            id(display_message_black) = std::string("{\"n_lines\": 2, \"line_0\": \"Waiting for lichess response\", \"line_1\": \"") + id(chess_time_control).current_option() + std::string("\"}");
+              id(display_message_black) = std::string("{\"n_lines\": 2, \"line_0\": \"Waiting for lichess response\", \"line_1\": \"") + id(chess_time_control).current_option() + std::string("\"}");
             id(display_message_white) = std::string("{\"n_lines\": 2, \"line_0\": \"Waiting for lichess response\", \"line_1\": \"") + id(chess_time_control).current_option() + std::string("\"}");
             id(oled_show_page_message).execute();
 
@@ -4483,7 +4700,7 @@ script:
     then:
       - lambda: |-
           JsonDocument root;
-          deserializeJson(root, json_str);
+          if (deserializeJson(root, json_str)) return;
 
           if (root["type"].is<std::string>() && root["type"].as<std::string>().length() > 0) {
 
@@ -4498,60 +4715,84 @@ script:
                 id(perform_lichess_api_call).execute("api_call", "{\"type\": \"getAccountInfoMain\"}", "");
             }
 
-            // ############# game id info ########
-            // #######################################
-            if ((root["type"].as<std::string>() == "createdGameId")){
-              std::string request_id = root["request_id"].as<std::string>();
-              if (id(userdefined_request_id) == request_id) {
-                // we recevied in some cases (challenge) the game id
-                id(userdefined_request_id) =  "";
+            if (root["type"] == "adapterReady") {
+              id(update_lichess_token).execute(true);
+              id(lichess_sync_game).execute(true);
+            }
+
+            if (root["type"] == "moveResult" && id(lichess_game_running) &&
+                root["id"].as<std::string>() == id(lichess_game_id).state &&
+                !id(lichess_pending_request).empty() &&
+                root["request_id"].as<std::string>() == id(lichess_pending_request)) {
+              if (root["status"] == "failed") {
+                id(lichess_reject_move).execute();
+              } else if (root["status"] == "unknown") {
+                id(lichess_pending_wait_at) = millis() - 15000U;
               }
+            }
 
-              // set the challenge id, for the case, the challenge is declined or canceled, so we can display the message
-              id(lichess_challenge_id) = root["id"].as<std::string>();
-
-              if (root["id"].as<std::string>() == "seek") {
-                // seek doesn't have a game_id
-                id(display_message_white) = "{\"n_lines\": 2, \"line_0\": \"Created game: " + root["id"].as<std::string>() + "\", \"line_1\": \"Waiting to be accepted ...\"}";
-                id(display_message_black) = "{\"n_lines\": 2, \"line_0\": \"Created game: " + root["id"].as<std::string>() + "\", \"line_1\": \"Waiting to be accepted ...\"}";
-                
+            if (root["type"] == "createdGameId") {
+              if (id(userdefined_request_id).empty() ||
+                  root["request_id"].as<std::string>() != id(userdefined_request_id)) return;
+              id(userdefined_request_id).clear();
+              std::string message;
+              const std::string resource_id = root["id"].as<std::string>();
+              if (root["status"] != "success") {
+                message = "{\"n_lines\": 1, \"line_0\": \"Game request failed\"}";
+              } else if (root["kind"] == "challenge" && resource_id.length() == 8) {
+                id(lichess_challenge_id) = resource_id;
+                id(lichess_challenge_outgoing) = true;
+                message = "{\"n_lines\": 2, \"line_0\": \"Challenge sent\", \"line_1\": \"Waiting for opponent\"}";
+              } else if (resource_id == "seek") {
+                message = "{\"n_lines\": 1, \"line_0\": \"Waiting for seek\"}";
               } else {
-                std::string game_id = root["id"].as<std::string>();                
-                if (root["status"].as<std::string>() == "success" && game_id != "idle" && game_id.length() == 8) {
-                  // we start board stream (we get game_id for challanges created only)
-                  id(lichess_game_id).publish_state(game_id);
-                } else if (root["status"].as<std::string>() != "success") {                  
-                  id(display_message_white) = "{\"n_lines\": 2, \"line_0\": \"WARNING\", \"line_1\": \"" + root["error"].as<std::string>() + "\"}";
-                  id(display_message_black) = "{\"n_lines\": 2, \"line_0\": \"WARNING\", \"line_1\": \"" + root["error"].as<std::string>() + "\"}";          
-                }
+                message = "{\"n_lines\": 1, \"line_0\": \"Waiting for game start\"}";
               }
+              id(display_message_white) = message;
+              id(display_message_black) = message;
               id(oled_show_page_message).execute();
+            }
+
+            if (root["type"] == "acceptChallenge" && !id(lichess_challenge_id).empty() &&
+                root["id"].as<std::string>() == id(lichess_challenge_id)) {
+              if (root["status"] == "success") {
+                id(lichess_challenge_id).clear();
+                id(oled_show_page_temporary_message).execute(
+                    "{\"n_lines\": 1, \"line_0\": \"Challenge accepted\"}", "both", 1500);
+              } else {
+                id(oled_show_page_temporary_message).execute(
+                    "{\"n_lines\": 1, \"line_0\": \"Accept failed\"}", "both", 1500);
+              }
             }
 
             // ############# new game started #############
             // #######################################
-            if (root["type"].as<std::string>() == "gameStart"){
-              // we skip all the correspondence games, since the event is sent in that case
+            if (root["type"] == "gameStart") {
+              const std::string game_id = root["gameId"].as<std::string>();
+              if (game_id.length() != 8 || root["speed"] == "correspondence" || id(lichess_game_running)) return;
+
+              id(game_paused) = false;
+              id(game_finished) = false;
+              id(lichess_game_running) = true;
+              id(lichess_reset_sync).execute();
+              id(userdefined_request_id).clear();
+              id(lichess_challenge_id).clear();
+              id(lichess_challenge_outgoing) = false;
+              id(lichess_restore_initial_position).execute();
+              if (id(raw_position_current) != id(raw_position_init)) {
+                id(lichess_resync_required) = true;
+                id(game_running) = false;
+              }
+              id(lichess_game_id).publish_state(game_id);
               if (id(lichess_tournament_id).state.length() == 8) {
                   id(beep_long).execute();
               } else {
                 id(beep_short).execute();
               }
 
-              id(game_running) = true;
-              id(white_to_move) = true;
-              // we could have some pgn_additionals from last game
-              id(pgn_history) = "";
-              id(last_move_pgn_additional) = "";
-
               // extract opponents name to be shown on display
               std::string opponent =  root["opponent"].as<std::string>();
               std::string me = id(lichess_account).current_option();
-              std::string game_id = root["gameId"].as<std::string>();
-
-              // we start board stream (if not startet by "createGameId" - response)
-              id(lichess_game_id).publish_state(game_id);
-
               if (id(lichess_main_json) != "" ) {
                 JsonDocument root_me;
                 deserializeJson(root_me, id(lichess_main_json));
@@ -4578,39 +4819,27 @@ script:
                 id(display_message_black) = "{\"n_lines\": 2, \"line_0\": \"" + me + "\", \"line_1\": \"" + id(chess_time_control).current_option() + "\"}";
               }
 
+              if (id(lichess_resync_required)) {
+                id(display_message_white) = "{\"n_lines\": 2, \"line_0\": \"Sync with Lichess\", \"line_1\": \"Set initial position\"}";
+                id(display_message_black) = id(display_message_white);
+              }
               id(lichess_opponent_name) = opponent;
               id(oled_show_page_message).execute();
 
-              // rise flag we are in lichess game
-              id(lichess_game_running) = true;
-
             }
 
-            // ############# game finished #############
-            // #######################################
-            if ((root["type"].as<std::string>() == "gameFinish" ) && (root["gameId"].as<std::string>() == id(lichess_game_id).state)){
-
-                // store the win-state
-                std::string curr_game_result = root["win"].as<std::string>();
-                std::string state = root["status"].as<std::string>();
-
-                // draw ?
-                if (state == "stalemate" || state == "draw") {
-                  curr_game_result = "1/2-1/2";
-                }
-
-                id(lichess_game_id).publish_state("idle");
-                id(inform_game_over).execute(curr_game_result);
-                id(post_game_operation).execute();
-                id(reset_current_game_values).execute();
-
-                // if we are in tournament, withdraw the game to set the initial position
-                id(lichess_arena_withdraw_by_id).execute();
+            if (root["type"] == "gameFinish" && id(lichess_game_running)) {
+              const std::string game_id = root["gameId"].as<std::string>();
+              if (game_id != id(lichess_game_id).state) return;
+              const std::string status = root["status"].as<std::string>();
+              const std::string result = chessboard_logic::lichess_result(root["win"].as<std::string>(), status);
+              const std::string reason = chessboard_logic::lichess_time_result(result, status);
+              id(lichess_finish_from_event).execute(game_id, result, reason);
             }
 
             // ############# new challenge #############
             // #######################################
-            if ((root["type"].as<std::string>() == "challenge" ) && !id(game_running) && (root["gameId"].as<std::string>().length() == 8) && (root["variant"].as<std::string>() == "standard")){
+            if ((root["type"].as<std::string>() == "challenge" ) && !id(game_running) && !id(lichess_game_running) && (root["gameId"].as<std::string>().length() == 8) && (root["variant"].as<std::string>() == "standard")){
 
                 std::string rated_string = "";
                 if (root["rated"].as<bool>() == false) {
@@ -4621,7 +4850,8 @@ script:
                 id(display_message_white) = "{\"n_lines\": 2, \"line_0\": \"" + root["opponent"].as<std::string>() + "\", \"line_1\": \"Accept?: "+ root["time_control"].as<std::string>() + rated_string + ", " + root["color"].as<std::string>() + "\"}";
                 id(oled_show_page_message).execute();
                 id(beep_long).execute();
-                id(lichess_challenge_id) = root["gameId"].as<std::string>();            
+                id(lichess_challenge_id) = root["gameId"].as<std::string>();
+                id(lichess_challenge_outgoing) = false;
             }
 
             // ############# challenge declined #############
@@ -4629,7 +4859,8 @@ script:
             if ((root["type"].as<std::string>() == "challengeCanceled" || root["type"].as<std::string>() == "challengeDeclined" ) && (root["id"].as<std::string>().length() == 8) && (root["id"].as<std::string>() == id(lichess_challenge_id))){
 
                 id(beep_long).execute();
-                id(lichess_challenge_id) = "";
+                id(lichess_challenge_id).clear();
+                id(lichess_challenge_outgoing) = false;
                 id(oled_show_page_temporary_message).execute("{\"n_lines\": 2, \"line_0\": \"Challenge canceled\", \"line_1\": \"Id: "+ root["id"].as<std::string>() + "\"}", "both", 2000);
                 id(reset_display_message).execute();              
                             
@@ -4657,13 +4888,6 @@ script:
                 id(oled_show_page_message).execute();
             }
 
-            // ############# stream event off #############
-            // #######################################
-            if ((root["type"].as<std::string>() == "streamBoardMain") && root["state"].is<std::string>()){
-                // api reseted game_id already within handler, we do it for the board
-                id(lichess_game_id).publish_state(root["state"].as<std::string>());
-            }
-
             // #######################################
             // ########### BOARD API #################
             // #######################################
@@ -4679,9 +4903,7 @@ script:
             // ############# opponent gone #############
             // #######################################
             if ((root["type"].as<std::string>() == "opponentGone") && (root["gone"].as<bool>() == true ) && (root["claimWinInSeconds"].as<int>() == 0) &&  (root["id"].as<std::string>() == id(lichess_game_id).state)  ){
-              delay(1000);  // Wait 1s to sync
-              // claim victory
-              id(perform_lichess_api_call).execute("api_call", "{\"type\": \"claim-victory\"}", "");
+              id(lichess_claim_after_delay).execute(id(lichess_game_id).state);
             }
 
             // ############# chat line #############
@@ -4700,94 +4922,8 @@ script:
               id(beep_short).execute();
             }
 
-            // ############# move on board #############
-            // #######################################
-            if ((root["type"].as<std::string>() == "gameState") && root["state"].is<std::string>() && (root["state"].as<std::string>() == "started") &&  (root["id"].as<std::string>() == id(lichess_game_id).state)){
-
-              // let the player know about the last move of opponent
-              std::string last_move = root["last"].as<std::string>();
-              std::string from = last_move.substr(0, 2);
-              std::string to = last_move.substr(2, 2);
-              int idx_from = id(chess_field_indexes)[from];
-
-              std::string moved_piece = "";
-              if (idx_from > -1 && idx_from < 64) {
-                char moved_piece_char = toupper(id(fen_position_previous)[idx_from]);
-                if (moved_piece_char != 'P') {
-                  moved_piece += moved_piece_char;
-                  moved_piece += ":";
-                }
-              }
-
-              // get number of moves
-              bool is_my_turn = (bool)( (root["n"].as<int>() % 2) == int(id(lichess_is_my_color_white)));
-
-              if (!is_my_turn) { // we want the opponents move
-                if( !id(lichess_opponent_at_board)) {
-                  // opponent is white and its turn
-                  if (!id(lichess_is_my_color_white)){
-                    id(display_message_black) = "{\"n_lines\": 1, \"line_0\": \"" + moved_piece +  last_move + "\"}";
-                    id(oled_black_acitve_page) = 2;
-                    id(beep_short).execute();
-                  }
-                  // opponent is black and its turn
-                  if (id(lichess_is_my_color_white)){
-                    id(display_message_white) = "{\"n_lines\": 1, \"line_0\":  \""+ moved_piece  + last_move + "\"}";
-                    id(oled_white_acitve_page) = 2;
-                    id(beep_short).execute();
-                  }
-                } else {
-                  // always beep, so we know, the otb-opponent move is accepted by lichess
-                  id(beep_short).execute();
-                }
-              } else if (id(lichess_opponent_at_board)) {
-                // always beep, so we know, our  move is accepted by lichess
-                id(beep_short).execute();
-              }
-
-              // store lichess move
-              id(current_move_uci_lichess) = last_move;
-
-              // if my turn, show the clock
-              if (id(white_to_move) && is_my_turn){ // I'm white and my turn
-                id(oled_white_acitve_page) = 1;
-              }
-
-              if (!id(white_to_move) && is_my_turn){  // I'm black and my turn
-                id(oled_black_acitve_page) = 1;
-              }
-
-              // update chessboard clock by values from lichess
-              std::string wclk = root["wclk"].as<std::string>();
-              std::string bclk = root["bclk"].as<std::string>();
-
-              // set white clock
-              size_t pos = wclk.find('+'); // Find the "+" character
-              if (pos != std::string::npos) {
-                  std::string first_part = wclk.substr(0, pos); // Extract first part
-                  id(time_control_timer_white) = std::stoi(first_part);
-                  id(timer_white).update();
-              }
-
-              // set black clock
-              pos = bclk.find('+'); // Find the "+" character
-              if (pos != std::string::npos) {
-                  std::string first_part = bclk.substr(0, pos); // Extract first part
-                  id(time_control_timer_black) = std::stoi(first_part);
-                  id(timer_black).update();
-              }
-
-              // draw offer ?
-              if ( ((root["wdraw"].as<int>() == 1) && !id(lichess_is_my_color_white)) || ((root["bdraw"].as<int>() == 1) && id(lichess_is_my_color_white)) ) {
-                id(beep_long).execute();
-                id(oled_show_page_temporary_message).execute("{\"n_lines\": 1, \"line_0\": \"DRAW?\"}", "otb", 2000);
-              }
-
-              // take back offer ?
-              if ( ((root["wback"].as<int>() == 1) && !id(lichess_is_my_color_white)) || ((root["bback"].as<int>() == 1) && id(lichess_is_my_color_white)) ) {
-                id(beep_long).execute();
-                id(oled_show_page_temporary_message).execute("{\"n_lines\": 1, \"line_0\": \"Takeback?\"}", "otb", 2000);
-              }
+            if (root["type"] == "gameState" || root["type"] == "gameFull") {
+              id(lichess_apply_state).execute(json_str);
             }
           }
 
@@ -4856,61 +4992,31 @@ script:
 
     # color: "white", "black", "both", "otb" (player otb is selected, lichess games only)
   - id: oled_show_page_temporary_message
+    mode: restart
     parameters:
       message: string
       color: string
       duration_ms: int
     then:
       - lambda: |-
-            if (color == "otb") {
-              if(id(lichess_game_running) && id(lichess_is_my_color_white)) {
-                color = "white";
-              }
-              if(id(lichess_game_running) && !id(lichess_is_my_color_white)) {
-                color = "black";
-              }
-              // we dont really need that case, makes not so much sence
-              if(id(lichess_game_running) && id(lichess_opponent_at_board)) {
-                color = "both";
-              }
-            }
-
-            // store previous values
-            std::string message_w = id(display_message_white);
-            std::string message_b = id(display_message_black);
-            int page_w = id(oled_white_acitve_page);
-            int page_b = id(oled_black_acitve_page);
-
-            if (color == "white" || color == "both") {
-              id(display_message_white) = message;
-              id(oled_white_acitve_page) = 2;
-            }
-            if (color == "black" || color == "both") {
-              id(display_message_black) = message;
-              id(oled_black_acitve_page) = 2;
-            }
-            // show temporary message
-            id(redraw_displays).execute();
-            // wait
-            delay(duration_ms);
-            // restore previous message
-            if (color == "white" || color == "both") {
-              id(display_message_white) = message_w;
-              id(oled_white_acitve_page) = page_w;
-            }
-            if (color == "black" || color == "both") {
-              id(display_message_black) = message_b;
-              id(oled_black_acitve_page) = page_b;
-            }
-            // show previous message
-            id(redraw_displays).execute();
+          if (color == "otb" && id(lichess_game_running)) {
+            color = id(lichess_opponent_at_board) ? "both" : (id(lichess_is_my_color_white) ? "white" : "black");
+          }
+          id(oled_temporary_white) = color == "white" || color == "both" ? message : "";
+          id(oled_temporary_black) = color == "black" || color == "both" ? message : "";
+          id(redraw_displays).execute();
+      - delay: !lambda return duration_ms;
+      - lambda: |-
+          id(oled_temporary_white).clear();
+          id(oled_temporary_black).clear();
+          id(redraw_displays).execute();
 
   # Script: led_update_initial_position_state — helper routine used by the main state machine / UI
   - id: led_update_initial_position_state
     then:
       - lambda: |-
           // if game not running only (or menu)
-          if (!id(game_running)) {
+          if (!id(game_running) && !id(game_finished)) {
             // turn all leds off
             id(led_all_turn_off).execute();
             // extract the current state of init position
@@ -5114,9 +5220,9 @@ script:
       userdefinded: bool
     then:
       lambda: |-
-        uint32_t id_val = millis();
-        char buf[16];
-        snprintf(buf, sizeof(buf), "%010u", (unsigned int) id_val);
+        static unsigned sequence = 0;
+        char buf[24];
+        snprintf(buf, sizeof(buf), "%u-%u", static_cast<unsigned>(millis()), ++sequence);
         if (!userdefinded) {
             id(current_request_id) = std::string(buf);
         } else {

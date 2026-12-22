@@ -4,18 +4,17 @@ This module contains small building blocks used by an AppDaemon integration:
 - A pool for berserk clients/sessions
 - An MQTT gateway (paho) with optional TLS
 - Worker threads to stream board state/events and to serialize API calls
-
-Only formatting, comments, and docstrings have been added; runtime behaviour is unchanged.
 """
 
 import berserk
+from berserk.exceptions import ResponseError
 import threading
 import queue
+from dataclasses import dataclass
 from typing import Callable, Dict, Optional, Tuple
 import json
 import paho.mqtt.client as paho
 import ssl
-import time
 import httpx
 import lichess_helpers as lh
 
@@ -32,6 +31,13 @@ def _default_log(msg: str, level: str = "INFO") -> None:
     """
     # Minimal fallback logger (AppDaemon will inject its own)
     print(f"[{level}] {msg}")
+
+
+class LichessSession(berserk.TokenSession):
+    def request(self, *args, **kwargs):
+        # Bound inactive reads so a cancelled stream can release its connection.
+        kwargs.setdefault("timeout", (5, 25))
+        return super().request(*args, **kwargs)
 
 
 class LichessClientPool:
@@ -62,7 +68,7 @@ class LichessClientPool:
             self._close_nolock(key)
             if not token or token == idle_token:
                 return
-            sess = berserk.TokenSession(token)
+            sess = LichessSession(token)
             self._sessions[key] = sess
             self._clients[key] = berserk.Client(sess)
 
@@ -138,7 +144,12 @@ class MqttGateway:
         self._client_id = mqtt_cfg.get("client_id", "appdaemon-lichess")
         self._log = log
 
-        self._client = paho.Client(client_id=self._client_id, protocol=paho.MQTTv311, clean_session=False)
+        self._client = paho.Client(
+            paho.CallbackAPIVersion.VERSION2,
+            client_id=self._client_id,
+            protocol=paho.MQTTv311,
+            clean_session=False,
+        )
 
         if username is not None:
             self._client.username_pw_set(username, password=password)
@@ -156,18 +167,23 @@ class MqttGateway:
 
         self._handlers: Dict[str, Callable[[str], None]] = {}
         self._subscriptions: Tuple[Tuple[str, int], ...] = tuple()
+        self._ignore_retained = set()
+        self.on_connected: Optional[Callable[[], None]] = None
+        self.on_disconnected: Optional[Callable[[], None]] = None
 
         self._client.on_connect = self._on_connect
         self._client.on_disconnect = self._on_disconnect
         self._client.on_message = self._on_message
 
-    def register_handler(self, topic: str, handler: Callable[[str], None]) -> None:
+    def register_handler(self, topic: str, handler: Callable[[str], None], *, replay_retained=True) -> None:
         """
         Register a handler callback for an MQTT topic.
 
         The handler is called with the decoded payload (string) whenever a message on `topic` arrives.
         """
         self._handlers[topic] = handler
+        if not replay_retained:
+            self._ignore_retained.add(topic)
 
     def connect_and_loop(self, subscriptions: Tuple[Tuple[str, int], ...]) -> None:
         """
@@ -201,722 +217,350 @@ class MqttGateway:
 
     # ---- callbacks ----
 
-    def _on_connect(self, client, userdata, flags, rc):
+    def _on_connect(self, client, userdata, flags, reason_code, properties):
         """
         paho callback: invoked on successful/failed connection.
         """
-        if rc != 0:
-            self._log(f"MQTT connection failed rc={rc}", LEVEL = "ERROR")
+        if reason_code.is_failure:
+            self._log(f"MQTT connection failed ({reason_code})", level="ERROR")
             return
-        self._log("MQTT connected, subscribing to topics...", LEVEL = "INFO")
+        self._log("MQTT connected, subscribing to topics...")
         if self._subscriptions:
             client.subscribe(list(self._subscriptions))
         self._log(
             f"MQTT ready in LichessApiHandler via paho. host={self._host}, port={self._port}, tls={'on' if self._tls_enabled else 'off'}"
         )
+        if self.on_connected:
+            self.on_connected()
 
-    def _on_disconnect(self, client, userdata, rc):
+    def _on_disconnect(self, client, userdata, flags, reason_code, properties):
         """
         paho callback: invoked when the client disconnects.
         """
-        self._log(f"MQTT disconnected rc={rc}", LEVEL = "INFO")
+        self._log(f"MQTT disconnected ({reason_code})")
+        if self.on_disconnected:
+            self.on_disconnected()
 
     def _on_message(self, client, userdata, msg):
         """
         paho callback: invoked on every incoming message; routes to registered handlers.
         """
+        if msg.retain and msg.topic in self._ignore_retained:
+            return
         payload = lh.payload_to_str(msg.payload)
         if payload is None:
             return
         handler = self._handlers.get(msg.topic)
         if handler:
-            handler(payload)
+            try:
+                handler(payload)
+            except Exception as error:
+                self._log(f"MQTT handler failed for {msg.topic} ({type(error).__name__})", level="WARNING")
 
 
-class LichessWorkerBoard:
+class _StreamWorker:
+    """Own a cancellation event and immutable inputs for each stream run."""
 
-
-    def __init__(self, main_worker: bool = False, idle_token: str = "idle", idle_game_id: str = "idle", log: Callable[[str, str], None] = lh.default_log):
-
-        """
-        Create a worker that streams board state for a single game.
-
-        Args:
-            main_worker: If True, the loop with client based on main-token is excuted,
-                otherwise, for opponent, just stream is open, but no board-events are perovided.
-                Nessesary to avoid "opponent left" notifications in the case of OTB games.
-            idle_token: Sentinel token indicating an inactive client.
-            idle_game_id: Sentinel game id indicating no active game.
-            log: Logger function accepting (message, level).
-        """
-        self._idle_token = idle_token
-        self._idle_game_id = idle_game_id
-        self._lichess_stream_board_init_value = lh.concat_values(self._idle_token, self._idle_game_id)
-        self._current_game_id = self._idle_game_id
-        self._current_token = self._idle_token
-
-        # single-threaded API worker to serialize Lichess calls
-        self._board_worker: Optional[threading.Thread] = None
+    def __init__(self, log):
+        self._log = log
         self._lock = threading.Lock()
-        self._stop_event_board = threading.Event()
+        self._thread = None
+        self._stop = None
+        self._publish = None
 
-        self._client_lichess: Optional[berserk.Client] = None
+    def register_publish_function(self, publish_function):
+        self._publish = publish_function
 
+    def is_any_thread_alive(self):
+        return bool(self._thread and self._thread.is_alive())
+
+    def _start(self, target, *args):
+        with self._lock:
+            if self._stop is not None and not self._stop.is_set() and self.is_any_thread_alive():
+                return
+            self._stop = threading.Event()
+            self._thread = threading.Thread(target=target, args=(self._stop, *args), daemon=True)
+            self._thread.start()
+
+    def stop_worker(self):
+        with self._lock:
+            if self._stop is not None:
+                self._stop.set()
+
+    def _publish_current(self, stop, event):
+        with self._lock:
+            if self._stop is stop and not stop.is_set() and self._publish is not None:
+                self._publish(json.dumps(event))
+
+
+class LichessWorkerBoard(_StreamWorker):
+    def __init__(self, main_worker=False, idle_game_id="idle", log=lh.default_log):
+        super().__init__(log)
         self._main_worker = main_worker
-        self._mqtt_publish_function  = None
+        self._idle_game_id = idle_game_id
+        self._current_game_id = idle_game_id
+        self._client = None
 
-        self.worker_type = "opponent"
-        if self._main_worker == True:
-            self.worker_type = "main"
+    def update_game_id(self, game_id):
+        if game_id != self._current_game_id:
+            self.stop_worker()
+            self._current_game_id = game_id
 
-        self._log = log
-
-        self._log(f"Board ({self.worker_type}) worker is initialized", LEVEL = "INFO")
-
-    def update_game_id(self, game_id:str) -> None:
-        """
-        Update the active game id.
-
-        If the game id changes, the corresponding worker stream is stopped so it can be restarted for the new game.
-        """
-        # check if game id really changed
-        if game_id == self._current_game_id:
-            return
-
-        self.stop_worker()
-
-        self._log(f"Board ({self.worker_type}) worker: game_id is updateded from {self._current_game_id} to {game_id}", LEVEL = "INFO")
-
-        # reset game_id to assist stopping of workers
-        self._current_game_id = game_id
-
-    def update_lichess_client(self, lichess_client: berserk.Client, new_token: str) -> None:
-        """
-        Update the Lichess client instance and (optionally) restart the worker if the token changed.
-        """
-        self._client_lichess = lichess_client
-        # check if token really changed
-        if new_token == self._current_token:
-            return
-
-        self.stop_worker()
-
-        # update token
-        self._current_token = new_token
-
-    def register_publish_function(self, publish_function: Callable[[str], None]):
-        """
-        Register a callback used to publish reduced JSON payloads (e.g., to MQTT).
-        """
-        self._mqtt_publish_function  = publish_function
-
-    def is_any_thread_alive(self):
-        """
-        Return True if the worker thread is currently alive.
-        """
-        return  bool(self._board_worker and self._board_worker.is_alive())
-
-
-    #####################################################################
-    ############## ---------- RUN WOKERS -------------  #################
-    #####################################################################
-
+    def update_lichess_client(self, client):
+        if client is not self._client:
+            self.stop_worker()
+            self._client = client
 
     def run_worker(self):
+        if self._client is not None and self._current_game_id not in ("", self._idle_game_id):
+            self._start(self._stream, self._client, self._current_game_id)
 
-        """
-        Start the worker thread if prerequisites are met and no worker is running.
-        """
-        token_plus_game_id = lh.concat_values(self._current_token, self._current_game_id)
-
-        # check if api thread is already running or token still not set, we skip starting
-        if ((self._lichess_stream_board_init_value == token_plus_game_id and self._board_worker and self._board_worker.is_alive()) 
-            or self._current_token == self._idle_token 
-            or self._current_game_id == self._idle_game_id
-            or self._current_token is None 
-            or self._current_token == "" 
-            or self._current_game_id is None 
-            or self._current_game_id == ""):
-            return
-
-        self._stop_event_board.clear()
-
-        self._log(f"Board {token_plus_game_id}: ({self.worker_type}) worker starting")
-
-        # start board worker thread ({self.worker_type})
-        self._board_worker = threading.Thread(
-            target=self._handle_board_stream,
-            args=(token_plus_game_id, ),
-            daemon=True
-        )
-        self._board_worker.start()
+    def _stream(self, stop, client, game_id):
+        while not stop.is_set():
+            try:
+                stream = client.board.stream_game_state(game_id)
+                try:
+                    for event in stream:
+                        if stop.is_set():
+                            return
+                        if self._main_worker:
+                            self._publish_current(stop, lh.reduce_response_board(game_id, event))
+                        if lh.check_game_over(event):
+                            return
+                finally:
+                    stream.close()
+            except Exception as error:
+                if not stop.is_set():
+                    self._log(f"Board stream interrupted ({type(error).__name__})", level="WARNING")
+            stop.wait(3)
 
 
-    #####################################################################
-    ############## ---------- STOP WOKERS ------------  #################
-    #####################################################################
-
-
-    def stop_worker(self):
-
-        """
-        Request the worker thread to stop and wait briefly for shutdown (best-effort).
-        """
-        # stop main board worker
-        if  self._board_worker is not None and self._board_worker.is_alive():
-
-            self._stop_event_board.set()
-
-            self._log(f"Board ({self.worker_type}) worker stopping")
-            # wait main board thread is finished
-            self._board_worker.join(timeout=2)
-
-            # check if main thread is stopped
-            if self._board_worker and self._board_worker.is_alive():
-                self._log(f"Stopping board worker ({self.worker_type}) failed")
-            else:
-                self._log(f"Board worker ({self.worker_type}) stopped")
-
-        # check if init variable is reseted
-        if self._lichess_stream_board_init_value != lh.concat_values(self._idle_token, self._idle_game_id):
-            self._log(f"Thread init-variable {self._lichess_stream_board_init_value} for stream board {self.worker_type} worker is still set", level="WARNING")
-
-
-    #####################################################################
-    ############## ---------- HANDLER FUNCTIONS ---------  ##############
-    #####################################################################
-
-    def _handle_board_stream(self, init_value):
-        """
-        Stream board/game state updates from Lichess and optionally publish reduced payloads.
-
-        This method runs inside the board worker thread.
-        """
-        # init_value is concat(token main + game_id)
-        splitted_init_value = lh.split_concated_values(init_value)
-        game_id = "idle"
-        if len(splitted_init_value) > 1:
-            game_id = splitted_init_value[1]
-
-        # init_value is token main
-        with  self._lock:
-            self._lichess_stream_board_init_value = init_value
-
-        self._log(f"Starting the board stream ({self.worker_type}): {init_value}")
-
-        for line in self._client_lichess.board.stream_game_state(game_id):
-            if line: # valid dic
-
-                if self._main_worker == True and self._mqtt_publish_function is not None:
-
-                    reduced_data = json.dumps(lh.reduce_response_board(game_id, line))
-                    # let ha know about the move
-                    self._mqtt_publish_function(reduced_data)
-                    self._log(f"Board ({self.worker_type}): {reduced_data}")
-
-                # check if we have to abort the game
-                if lh.check_game_over(line):
-                    self._log(f"Terminating the board stream ({self.worker_type}): {init_value}")
-                    # close the stream
-                    break
-
-            if self._stop_event_board.is_set():
-                self._log(f"Board stream stop event set, terminating the board stream ({self.worker_type}): {init_value}")
-                break
-            with self._lock:
-                if (lh.concat_values(self._current_token, self._current_game_id)  != init_value):
-                    self._log(f"Board stream stopping: game_id or token changed, terminating the board stream ({self.worker_type}): {init_value}")
-                    break
-        # we are ready to go
-        self._log(f"Terminated board stream ({self.worker_type}): {init_value}")
-        with  self._lock:
-            self._lichess_stream_board_init_value = lh.concat_values(self._idle_token, self._idle_game_id)
-
-
-class LichessWorkerEvent:
-
-
-    def __init__(self, idle_token: str = "idle", log: Callable[[str, str], None] = lh.default_log):
-
-        """
-        Create a worker that streams incoming Lichess events.
-
-        Args:
-            idle_token: Sentinel token indicating an inactive client.
-            log: Logger function accepting (message, level).
-        """
+class LichessWorkerEvent(_StreamWorker):
+    def __init__(self, idle_token="idle", log=lh.default_log):
+        super().__init__(log)
         self._idle_token = idle_token
-        self._lichess_stream_event_init_value = self._idle_token
-        self._current_token = self._idle_token
+        self._token = idle_token
 
-        # single-threaded API worker to serialize Lichess calls
-        self._stream_worker: Optional[threading.Thread] = None
-        self._lock = threading.Lock()
-        self._stop_event_stream = threading.Event()
-
-        self._mqtt_publish_function  = None
-        self._log = log
-
-        self._log(f"Event worker is initialized", LEVEL = "INFO")
-
-
-    def update_lichess_token(self, new_token: str) -> None:
-        """
-        Update the Lichess client token and (optionally) restart the worker if the token changed.
-        We dont use berserk client here, because we berserk - stream doesn't sents heartbeat every 7s,
-        so, we are not able to abort the stream manually.
-        """
-        # check if token really changed
-        if new_token == self._current_token:
-            return
-
-        self.stop_worker()
-
-        # update token
-        self._current_token = new_token
-
-    def register_publish_function(self, publish_function: Callable[[str], None]):
-        """
-        Register a callback used to publish reduced JSON payloads (e.g., to MQTT).
-        """
-        self._mqtt_publish_function  = publish_function
-
-    def is_any_thread_alive(self):
-        """
-        Return True if the worker thread is currently alive.
-        """
-        return  bool(self._stream_worker and self._stream_worker.is_alive())
-
-
-    #####################################################################
-    ############## ---------- RUN WOKERS -------------  #################
-    #####################################################################
-
+    def update_lichess_token(self, token):
+        if token != self._token:
+            self.stop_worker()
+            self._token = token
 
     def run_worker(self):
+        if self._token and self._token != self._idle_token:
+            self._start(self._stream, self._token)
 
-        """
-        Start the worker thread if prerequisites are met and no worker is running.
-        """
-        # check if api thread is already running or token still not set, we skip starting
-        if ((self._lichess_stream_event_init_value == self._current_token and self._lichess_stream_event_init_value != self._idle_token and self._stream_worker and self._stream_worker.is_alive()) 
-                or self._current_token == self._idle_token 
-                or self._current_token is None 
-                or self._current_token == ""):
-            return
-
-        self._stop_event_stream.clear()
-
-        self._log(f"Stream worker started")
-        # start stream worker thread
-        self._stream_worker = threading.Thread(
-            target=self._handle_incoming_events,
-            args=(self._current_token,),
-            daemon=True
-        )
-        self._stream_worker.start()
-
-
-    #####################################################################
-    ############## ---------- STOP WOKERS ------------  #################
-    #####################################################################
+    def _stream(self, stop, token):
+        while not stop.is_set():
+            try:
+                with httpx.stream(
+                    "GET",
+                    "https://lichess.org/api/stream/event",
+                    headers={"Authorization": f"Bearer {token}"},
+                    timeout=httpx.Timeout(20.0, connect=5.0),
+                ) as response:
+                    response.raise_for_status()
+                    for line in response.iter_lines():
+                        if stop.is_set():
+                            return
+                        if line:
+                            event = lh.reduce_response_event(json.loads(line))
+                            if event is not None:
+                                self._publish_current(stop, event)
+            except Exception as error:
+                if not stop.is_set():
+                    self._log(f"Lichess event stream interrupted ({type(error).__name__})", level="WARNING")
+            stop.wait(3)
 
 
-    def stop_worker(self):
-
-        """
-        Request the worker thread to stop and wait briefly for shutdown (best-effort).
-        """
-        if self._stream_worker and self._stream_worker.is_alive():
-            self._log(f"Stream event worker is running, trying to stop")
-            # thread shutdown
-            self._stop_event_stream.set()
-            # we reset the token to idle to stop the stream
-            self._current_token =  self._idle_token
-
-            if self._stream_worker and self._stream_worker.is_alive():
-                # stream sends alive check every 7s, we wait longer here
-                self._stream_worker.join(timeout=8)
-
-            # check if stream thread is stopped
-            if self._stream_worker and self._stream_worker.is_alive():
-                self._log(f"Stopping Stream event worker failed")
-            else:
-                self._log(f"Stream worker stopped")
-
-        # check if init variable is reseted
-        if self._lichess_stream_event_init_value != self._idle_token:
-            self._log(f"Thread init-variable for stream event worker is still set", level="WARNING")
+_MOVE_CALLS = {"makeMove", "makeMoveOpponent"}
+_OPPONENT_CALLS = {"makeMoveOpponent", "resignOpponent", "drawOpponent"}
+_GAME_CALLS = _MOVE_CALLS | _OPPONENT_CALLS | {
+    "abort", "resign", "claim-victory", "draw", "takeback", "writeChatMessage",
+}
 
 
-    #####################################################################
-    ############## ---------- HANDLER FUNCTIONS ---------  ##############
-    #####################################################################
-
-    def _handle_incoming_events(self, token_init):
-
-        """
-        Stream incoming board events from Lichess and optionally publish reduced payloads.
-
-        This method runs inside the event worker thread.
-        """
-        self._lichess_stream_event_init_value = token_init
-
-        self._log(f"Starting the stream (event): {token_init}")
-
-        URL = "https://lichess.org/api/stream/event"
-        headers={
-        "Authorization": f"Bearer {token_init}"
-        }
-
-        # we use httpx here, because berserk - stream doesn't sents heartbeat every 7s
-        with httpx.stream("GET", URL, headers=headers, timeout=None) as response:
-            for line in response.iter_lines():
-                if line:
-                    event = json.loads(line)
-                    reduced_data = lh.reduce_response_event(event)
-                    if reduced_data is not None:
-                        reduced_data_json = json.dumps(reduced_data)
-                        self._log(f"Event: {reduced_data_json}")
-                        if self._mqtt_publish_function is not None:
-                            self._mqtt_publish_function(reduced_data_json)
-                    else:
-                        self._log(f"Event: manually skipped event {event}")
-                if self._stop_event_stream.is_set():
-                    self._log(f"Stream stop event set, terminating the stream (event): {self._lichess_stream_event_init_value}")
-                    break
-                with  self._lock:
-                    if self._lichess_stream_event_init_value != self._current_token:
-                        self._log(f"Terminating the event stream (token changed): {self._lichess_stream_event_init_value}->{self._current_token}")
-                        # close the stream
-                        break
-
-        self._log(f"Terminated the stream (event): {self._lichess_stream_event_init_value}")
-        self._lichess_stream_event_init_value = self._idle_token
+@dataclass(frozen=True, repr=False)
+class _ApiRequest:
+    data: dict
+    call_type: str
+    main_client: Optional[berserk.Client]
+    opponent_client: Optional[berserk.Client]
+    game_id: Optional[str]
+    game_generation: int
 
 
 class LichessWorkerApi:
+    """Serialize API calls within a run and keep queued calls in their original context."""
 
-    def __init__(self, idle_token: str = "idle", idle_game_id: str = "idle", log: Callable[[str, str], None] = lh.default_log):
-
-        """
-        Create a worker that serializes API calls to Lichess via a single thread.
-
-        Args:
-            idle_token: Sentinel token indicating an inactive client.
-            idle_game_id: Sentinel game id indicating no active game.
-            log: Logger function accepting (message, level).
-        """
-        self._idle_token = idle_token
+    def __init__(self, idle_game_id="idle", log=lh.default_log):
         self._idle_game_id = idle_game_id
-        self._lichess_api_init_value = self._idle_token
-        self._current_game_id = self._idle_game_id
-        self._current_token_main = self._idle_token
-        self._current_token_opponent = self._idle_token
-
-        # single-threaded API worker to serialize Lichess calls
-        self._api_worker: Optional[threading.Thread] = None
-        self._lock = threading.Lock()
-        self._stop_event_api = threading.Event()
-        self._api_q = queue.Queue()
-
-        self._client_lichess_main: Optional[berserk.Client] = None
-        self._client_lichess_opponent: Optional[berserk.Client] = None
-
-        self._mqtt_publish_function  = None
+        self._game_id = idle_game_id
+        self._game_generation = 0
+        self._main_client = None
+        self._opponent_client = None
         self._log = log
+        self._publish = None
+        self._lock = threading.Lock()
+        self._thread = None
+        self._requests = None
+        self._stop = None
 
-        self._log(f"Api worker is initialized", LEVEL = "INFO")
+    def register_publish_function(self, publish_function):
+        self._publish = publish_function
 
-    def update_game_id(self, game_id:str) -> None:
-        """
-        Update the active game id.
+    def update_game_id(self, game_id):
+        with self._lock:
+            if game_id != self._game_id:
+                self._game_id = game_id
+                self._game_generation += 1
 
-        If the game id changes, the corresponding worker stream is stopped so it can be restarted for the new game.
-        """
-        # check if game id really changed
-        if game_id == self._current_game_id:
-            return
+    def update_lichess_client_main(self, client):
+        with self._lock:
+            self._main_client = client
 
-        # reset game_id to assist stopping of workers
-        self._current_game_id = game_id
-
-    def update_lichess_client_main(self, lichess_client: berserk.Client, new_token: str) -> None:
-        """
-        Update the main (authenticated) Lichess client and token used for API calls.
-        """
-        self._client_lichess_main = lichess_client
-        # check if token really changed
-        if new_token == self._current_token_main:
-            return
-
-        # update token
-        self._current_token_main = new_token
-
-        # let the chessboard know, we changed the token
-        if self._mqtt_publish_function is not None:
-            token_json = json.dumps(
-                {
-                    "type": "mainTokenChanged",
-                    "status": "success"
-                }
-            )
-            self._mqtt_publish_function(token_json)
-
-    def update_lichess_client_opponent(self, lichess_client: berserk.Client, new_token: str) -> None:
-        """
-        Update the opponent Lichess token/client used for opponent actions (best-effort).
-
-        If the token is set to the idle token, the stored opponent client is cleared.
-        """
-        self._client_lichess_opponent = lichess_client
-        # check if token really changed
-        if new_token == self._current_token_opponent:
-            return
-
-        # update token
-        self._current_token_opponent = new_token
-
-        # we have to reset client if idle token
-        if new_token == self._idle_token and self._client_lichess_opponent is not None:
-            self._client_lichess_opponent = None
-
-    def register_publish_function(self, publish_function: Callable[[str], None]):
-        """
-        Register a callback used to publish reduced JSON payloads (e.g., to MQTT).
-        """
-        self._mqtt_publish_function  = publish_function
-
-    def perform_api_call(self, api_json: str):
-        """
-        Enqueue an API call (JSON string) for processing by the API worker thread.
-        """
-        if api_json and api_json != self._idle_game_id:
-            self._api_q.put(api_json)
+    def update_lichess_client_opponent(self, client):
+        with self._lock:
+            self._opponent_client = client
 
     def is_any_thread_alive(self):
-        """
-        Return True if the worker thread is currently alive.
-        """
-        return  bool(self._api_worker and self._api_worker.is_alive())
-
-
-    #####################################################################
-    ############## ---------- RUN WOKERS -------------  #################
-    #####################################################################
-
+        return bool(self._thread and self._thread.is_alive())
 
     def run_worker(self):
-
-        """
-        Start the worker thread if prerequisites are met and no worker is running.
-        """
-        # check if api thread is already running, we skip starting
-        if (self._api_worker and self._api_worker.is_alive()) or self._current_token_main == self._idle_token or self._current_token_main is None or self._current_token_main == "":
-            return
-
-        self._log(f"API worker starting")
-
-        self._stop_event_api.clear()
-
-        # start api worker thread
-        self._api_worker = threading.Thread(
-            target=self._handle_api_calls,
-            daemon=True
-        )
-        self._api_worker.start()
-
-
-    #####################################################################
-    ############## ---------- STOP WOKERS ------------  #################
-    #####################################################################
-
+        with self._lock:
+            if self._main_client is None or self._requests is not None:
+                return False
+            self._stop = threading.Event()
+            self._requests = queue.Queue()
+            self._thread = threading.Thread(
+                target=self._consume, args=(self._requests, self._stop), daemon=True
+            )
+            self._thread.start()
+            return True
 
     def stop_worker(self):
+        with self._lock:
+            if self._requests is not None:
+                self._stop.set()
+                self._requests.put(None)
+                self._requests = None
 
-        """
-        Request the worker thread to stop and wait briefly for shutdown (best-effort).
-        """
-        if self._api_worker and self._api_worker.is_alive():
-            self._log(f"API main worker is running, trying to stop")
-            # sentinel shutdown
-            self._api_q.put("terminate_api_worker")
-            # thread shutdown
-            self._stop_event_api.set()
-
-            if self._api_worker and self._api_worker.is_alive():
-                self._api_worker.join(timeout=1)
-
-            # check if api thread is stopped
-            if self._api_worker and self._api_worker.is_alive():
-                self._log(f"Stopping API main worker failed", level="WARNING")
-            else:
-                self._log(f"API main worker stopped")
-
-        # check if init variable is reseted
-        if self._lichess_api_init_value != self._idle_token:
-            self._log(f"Thread init-variable for API main worker is still set", level="WARNING")
-
-
-    #####################################################################
-    ############## ---------- HANDLER FUNCTIONS ---------  ##############
-    #####################################################################
-
-
-    def _handle_api_calls(self):
-        """
-        Main API worker loop: consume queued API requests and execute them sequentially.
-        """
-        # we set to any value, that is not equal to idle
-        self._lichess_api_init_value = "loop_is_running"
-        # init_value is token main
-        self._log(f"Starting main-loop")        
-
-        while True:
-            # get next item from the queue
-            try:
-                item = self._api_q.get(timeout=1)
-            except queue.Empty:
-                continue
-
-            # check for stop event
-            if self._stop_event_api.is_set():
-                self._log(f"Terminating main-loop due to stop event")
-                break
-
-            # check for sentinel
-            if item == "terminate_api_worker":
-                self._log(f"Terminating main-loop due to sentinel")
-                break
-
-            # handle the API call
-            try:
-                if item:
-                    self._perform_api_call(item)
-                else:
-                    self._log(f"Empty API call received", level="WARNING")
-            except Exception as e:
-                self._log(f"API call error: {e}", level="ERROR")
-            finally:
-                self._api_q.task_done()
-
-            # if a game isn't running, we sleep
-            if self._current_game_id == self._idle_game_id:
-                time.sleep(1)
-
-        self._log(f"Terminated main-loop")
-        self._lichess_api_init_value = self._idle_token
-
-
-    #####################################################################
-    ############## ---------- HELPER FUNCTIONS ----------  ##############
-    #####################################################################
-
-    def _perform_api_call(self, new):
-
-        """
-        Decode and dispatch a single API request.
-
-        The request is expected to be a JSON string with a `type` field that determines the action.
-        """
+    def perform_api_call(self, payload):
+        if not payload or payload == "idle":
+            return
         try:
-            json_data = json.loads(new)
-        except json.JSONDecodeError as e:
-            self._log(f"Invalid JSON in api_call: {e} payload={new!r}", level="WARNING")
+            data = json.loads(payload)
+            call_type = data.get("type") if isinstance(data, dict) else None
+            if not isinstance(call_type, str):
+                raise ValueError("Missing API call type")
+        except ValueError:
+            self._log("Ignoring malformed Lichess API request", level="WARNING")
             return
 
-        call_type = json_data.get("type", None)
+        with self._lock:
+            game_id = data.get("game_id", self._game_id) if call_type in _GAME_CALLS else None
+            request = _ApiRequest(
+                data, call_type, self._main_client, self._opponent_client, game_id, self._game_generation
+            )
+            if self._requests is not None:
+                self._requests.put(request)
+                return
+        self._move_result(request, "failed")
 
-        self._log(f"API-call: " + json.dumps(json_data))
+    def _matches_context(self, request):
+        if request.call_type in _GAME_CALLS and (
+            request.game_id in (None, "", self._idle_game_id)
+            or request.game_id != self._game_id
+            or request.game_generation != self._game_generation
+        ):
+            return False
+        if request.call_type in _OPPONENT_CALLS:
+            return request.opponent_client is not None and request.opponent_client is self._opponent_client
+        if request.call_type == "createGame" and request.opponent_client is not self._opponent_client:
+            return False
+        return request.main_client is not None and request.main_client is self._main_client
 
-        if json_data and call_type:
+    def _consume(self, requests, stop):
+        while not stop.is_set():
+            request = requests.get()
+            if request is None or stop.is_set():
+                return
+            with self._lock:
+                current = self._matches_context(request)
+            if not current:
+                self._move_result(request, "failed")
+                continue
+            try:
+                response = self._dispatch(request)
+            except ResponseError as error:
+                self._log(f"Lichess API request returned HTTP {error.status_code}", level="WARNING")
+                if not stop.is_set():
+                    self._move_result(request, "failed" if 400 <= error.status_code < 500 else "unknown")
+                continue
+            except Exception as error:
+                self._log(f"Lichess API call failed ({type(error).__name__})", level="WARNING")
+                # A transport error may occur after the server has already applied a move.
+                if not stop.is_set():
+                    self._move_result(request, "unknown")
+                continue
 
             with self._lock:
+                if stop.is_set() or not self._matches_context(request):
+                    continue
+                if response is not None and self._publish is not None:
+                    self._publish(response)
+                self._move_result(request, "success")
 
-                valid_token = self._current_token_main != self._idle_token and self._client_lichess_main is not None
-                valid_token_opponent = (self._current_token_opponent == self._idle_token and self._client_lichess_opponent is None) or (self._current_token_opponent != self._idle_token and self._client_lichess_opponent is not None)
-                valid_game_id = self._current_game_id != self._idle_game_id
-                
-                if valid_token == True:
+    def _move_result(self, request, status):
+        if request.call_type in _MOVE_CALLS and self._publish is not None:
+            self._publish(json.dumps({
+                "type": "moveResult",
+                "status": status,
+                "id": request.game_id,
+                "move": request.data.get("move"),
+                "request_id": request.data.get("request_id"),
+            }))
 
-                    if call_type == "getAccountInfoMain":
-                        json_response = lh.getAccountInfoMain(self._client_lichess_main, self_log=self._log)
-                        self._mqtt_publish_function(json_response)
-                        return
+    def _dispatch(self, request):
+        data = request.data
+        client = request.main_client
+        opponent = request.opponent_client
+        game_id = request.game_id
 
-                    if call_type == "abortRunningGames":
-                        lh.abortRunningGames(self._client_lichess_main, self_log=self._log)
-                        return
-
-                    if call_type == "withdrawTornament":
-                        lh.withdrawTornament(json_data, self._client_lichess_main, self_log=self._log)
-                        return
-
-                    if call_type == "joinTournamentByName":
-                        json_response = lh.joinTournamentByName(json_data, self._client_lichess_main, self_log=self._log)
-                        self._mqtt_publish_function(json_response)
-                        return
-
-                    if call_type == "joinTournamentById":
-                        json_response = lh.joinTournamentById(json_data, self._client_lichess_main, self_log=self._log)
-                        self._mqtt_publish_function(json_response)
-                        return
-                    
-                    if call_type == "acceptChallenge":
-                        json_response = lh.acceptChallenge(json_data, self._client_lichess_main, self_log=self._log)
-                        self._mqtt_publish_function(json_response)
-                        return
-
-                if valid_token == True and valid_token_opponent == True:
-
-                    if call_type == "createGame" :
-                        json_response = lh.createGame(json_data, self._client_lichess_main, self._client_lichess_opponent, self_log=self._log)
-                        self._mqtt_publish_function(json_response)
-                        return
-
-                if valid_token == True and valid_game_id == True:
-
-                    if call_type == "abort":
-                        lh.abort(self._client_lichess_main, self._current_game_id, self_log=self._log)
-                        return
-
-                    if call_type == "resign":
-                        lh.resign(self._client_lichess_main, self._current_game_id, self_log=self._log)
-                        return
-
-                    if call_type == "claim-victory":
-                        lh.claimVictory(self._client_lichess_main, self._current_game_id, self_log=self._log)
-                        return
-
-                    if call_type == "makeMove":
-                        lh.makeMove(json_data, self._client_lichess_main, self._current_game_id, self_log=self._log)
-                        return
-
-                    if call_type == "draw":
-                        lh.draw(json_data, self._client_lichess_main, self._current_game_id, self_log=self._log)
-                        return
-
-                    if call_type == "takeback":
-                        lh.takeback(json_data, self._client_lichess_main, self._current_game_id, self_log=self._log)
-                        return
-
-                    if call_type == "writeChatMessage":
-                        lh.writeChatMessage(json_data, self._client_lichess_main, self._current_game_id, self_log=self._log)
-                        return
-
-                if valid_token_opponent == True and valid_game_id == True:
-
-                    if call_type == "makeMoveOpponent":
-                        lh.makeMoveOpponent(json_data, self._client_lichess_opponent, self._current_game_id, self_log=self._log)
-                        return
-
-                    if call_type == "resignOpponent":
-                        lh.resignOpponent(self._client_lichess_opponent, self._current_game_id, self_log=self._log)
-                        return
-
-                    if call_type == "drawOpponent":
-                        lh.drawOpponent(json_data, self._client_lichess_opponent, self._current_game_id, self_log=self._log)
-                        return
-
-                # we should return till that point
-                self._log(f"API-Call " + json.dumps(json_data) + f" could not be performed! Main:({self._current_token_main}), Opp:({self._current_token_opponent}), GameID:({self._current_game_id})", level="WARNING")
+        match request.call_type:
+            case "getAccountInfoMain":
+                return lh.getAccountInfoMain(client, self_log=self._log)
+            case "abortRunningGames":
+                lh.abortRunningGames(client, self_log=self._log)
+            case "withdrawTournament" | "withdrawTornament":
+                lh.withdrawTournament(data, client, self_log=self._log)
+            case "joinTournamentByName":
+                return lh.joinTournamentByName(data, client, self_log=self._log)
+            case "joinTournamentById":
+                return lh.joinTournamentById(data, client, self_log=self._log)
+            case "acceptChallenge":
+                return lh.acceptChallenge(data, client, self_log=self._log)
+            case "createGame":
+                return lh.createGame(data, client, opponent, self_log=self._log)
+            case "abort":
+                lh.abort(client, game_id, self_log=self._log)
+            case "resign":
+                lh.resign(client, game_id, self_log=self._log)
+            case "claim-victory":
+                lh.claimVictory(client, game_id, self_log=self._log)
+            case "makeMove":
+                lh.makeMove(data, client, game_id, self_log=self._log)
+            case "draw":
+                lh.draw(data, client, game_id, self_log=self._log)
+            case "takeback":
+                lh.takeback(data, client, game_id, self_log=self._log)
+            case "writeChatMessage":
+                lh.writeChatMessage(data, client, game_id, self_log=self._log)
+            case "makeMoveOpponent":
+                lh.makeMoveOpponent(data, opponent, game_id, self_log=self._log)
+            case "resignOpponent":
+                lh.resignOpponent(opponent, game_id, self_log=self._log)
+            case "drawOpponent":
+                lh.drawOpponent(data, opponent, game_id, self_log=self._log)
+            case _:
+                self._log("Ignoring unsupported Lichess API request", level="WARNING")

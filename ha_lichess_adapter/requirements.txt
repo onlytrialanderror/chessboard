@@ -1,9 +1,5 @@
-paho
-berserk
-ssl
-json
-threading
-queue
-typing
-yaml
-datetime
+appdaemon==4.6.0
+berserk==0.14.0
+httpx==0.29.0
+paho-mqtt==2.2.0
+PyYAML==6.0.5

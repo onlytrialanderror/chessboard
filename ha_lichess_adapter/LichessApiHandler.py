@@ -29,7 +29,6 @@ from lichess_components import (
 
 IDLE_GAME_ID = "idle"
 IDLE_LICHESS_TOKEN = "idle"
-IDLE_MQTT_STATE = "idle"
 
 STATUS_OFFLINE = "offline"
 STATUS_ONLINE = "online"
@@ -53,289 +52,156 @@ CLIENT_NAME_BOARD_OPPONENT = "client_board_opponent"
 
 
 class LichessApiHandler(hass.Hass):
-    """AppDaemon app coordinating MQTT input with Lichess worker threads.
-
-    Lifecycle:
-      - ``initialize`` creates the MQTT gateway, loads secrets, and instantiates workers.
-      - MQTT callbacks update tokens / game id and start/stop workers accordingly.
-      - ``terminate`` stops workers and closes sessions on shutdown/reload.
-
-    Notes:
-      - Tokens are expected to arrive encrypted; decryption happens via
-        :func:`lichess_helpers.decrypt_message` using ``chessboard_secret_key``.
-      - The "idle" token/game id values are used to represent a disconnected state.
-    """
-
-    # Store the encryption secret key (loaded from secrets.yaml).
-    _current_secret_key = None
+    """Coordinate the board's MQTT state with the Lichess sessions and workers."""
 
     def initialize(self) -> None:
-        """AppDaemon entry point; called once when the app starts."""
         self.log("AppDaemon LichessApiHandler script initialized!")
-
-        # ---- Load secrets (local file) ----
-        self.secrets = lh.load_secrets(SECRET_PATH)
-
-        # ---- Chess secret key ----
-        self._current_secret_key = self.secrets.get("chessboard_secret_key", None)
+        secrets = lh.load_secrets(SECRET_PATH)
+        self._current_secret_key = secrets.get("chessboard_secret_key")
         if not self._current_secret_key:
-            raise RuntimeError(
-                "Missing 'chessboard_secret_key' in {}.".format(SECRET_PATH)
-            )
+            raise RuntimeError(f"Missing chessboard_secret_key in {SECRET_PATH}.")
 
-        # ---- MQTT config (from secrets.yaml) ----
-        self._mqtt = MqttGateway(self.secrets, self.log)
+        self._board_online = False
+        self._token_main = IDLE_LICHESS_TOKEN
+        self._token_opponent = IDLE_LICHESS_TOKEN
+        self._clients = LichessClientPool(log=self.log)
+        self._worker_board_main = LichessWorkerBoard(True, IDLE_GAME_ID, self.log)
+        self._worker_board_opponent = LichessWorkerBoard(False, IDLE_GAME_ID, self.log)
+        self._worker_event = LichessWorkerEvent(IDLE_LICHESS_TOKEN, self.log)
+        self._worker_api = LichessWorkerApi(IDLE_GAME_ID, self.log)
+        self._workers = (
+            self._worker_api, self._worker_event, self._worker_board_main, self._worker_board_opponent
+        )
 
-        # ---- MQTT topic routing ----
-        # Each handler is a small adapter that forwards work to the correct worker.
-        self._mqtt.register_handler(MQTT_API_CALL_TOPIC, self._on_mqtt_api_call)
+        self._mqtt = MqttGateway(secrets, self.log)
+        for worker in self._workers:
+            worker.register_publish_function(self.publish_response)
+
+        self._mqtt.register_handler(MQTT_API_CALL_TOPIC, self._worker_api.perform_api_call, replay_retained=False)
         self._mqtt.register_handler(MQTT_GAME_ID_TOPIC, self._on_mqtt_game_id)
         self._mqtt.register_handler(MQTT_TOKEN_MAIN_TOPIC, self._on_mqtt_token_main)
         self._mqtt.register_handler(MQTT_TOKEN_OPP_TOPIC, self._on_mqtt_token_opponent)
         self._mqtt.register_handler(MQTT_STATUS_TOPIC, self._on_mqtt_chessboard_status)
+        self._mqtt.on_connected = self._request_board_state
+        self._mqtt.on_disconnected = self._clear_board_state
 
-        # ---- Initialize MQTT client ----
-        # Subscribing to all relevant topics; handlers above will dispatch work.
-        self._mqtt.connect_and_loop(
-            (
-                (MQTT_API_CALL_TOPIC, 0),
-                (MQTT_GAME_ID_TOPIC, 0),
-                (MQTT_TOKEN_MAIN_TOPIC, 0),
-                (MQTT_TOKEN_OPP_TOPIC, 0),
-                (MQTT_STATUS_TOPIC, 0),
+        # A retained status message can arrive as soon as the network loop starts.
+        self._mqtt.connect_and_loop(tuple(
+            (topic, 0) for topic in (
+                MQTT_API_CALL_TOPIC, MQTT_GAME_ID_TOPIC, MQTT_TOKEN_MAIN_TOPIC,
+                MQTT_TOKEN_OPP_TOPIC, MQTT_STATUS_TOPIC,
             )
-        )
-
-        # Current runtime state (protected by worker-internal locks where needed).
-        self._current_game_id = IDLE_GAME_ID
-        self._token_main = IDLE_LICHESS_TOKEN
-        self._token_opponent = IDLE_LICHESS_TOKEN
-
-        # Keep references to sessions so we can close them on token change.
-        # Lichess (berserk) clients/sessions are managed by this pool.
-        self._clients = LichessClientPool(log=self.log)
-
-        # Worker instances:
-        # - Board workers stream board/game state per player token
-        # - Event worker streams account events for the main token
-        # - API worker performs on-demand API calls and pushes responses
-        self._worker_board_main = LichessWorkerBoard(True, IDLE_LICHESS_TOKEN, IDLE_GAME_ID, self.log)
-        self._worker_board_opponent = LichessWorkerBoard(False, IDLE_LICHESS_TOKEN, IDLE_GAME_ID, self.log)
-        self._worker_event = LichessWorkerEvent(IDLE_LICHESS_TOKEN, self.log)
-        self._worker_api = LichessWorkerApi(IDLE_LICHESS_TOKEN, IDLE_GAME_ID, self.log)
-
-        # Register a shared publisher for all workers so they can send results back over MQTT.
-        self._worker_board_main.register_publish_function(self.publish_response)
-        self._worker_board_opponent.register_publish_function(self.publish_response)
-        self._worker_event.register_publish_function(self.publish_response)
-        self._worker_api.register_publish_function(self.publish_response)
-
+        ))
         self.log("Initialization complete for LichessApiHandler")
 
     def terminate(self) -> None:
-        """Called by AppDaemon on shutdown/reload; best-effort cleanup."""
-        # Stop workers first (threads) to avoid them using closing sessions.
-        try:
-            self._worker_api.stop_worker()
-            self._worker_event.stop_worker()
-            self._worker_board_main.stop_worker()
-            self._worker_board_opponent.stop_worker()
-        except Exception:
-            # Keep shutdown resilient; AppDaemon may call terminate during partial init.
-            pass
-
-        # Close any lingering HTTP sessions in the client pool.
-        try:
-            self._clients.close_all()
-        except Exception:
-            pass
-
-        # Stop the MQTT loop to prevent callbacks after shutdown.
-        try:
-            if hasattr(self, "_mqtt") and self._mqtt:
-                self._mqtt.stop()
-        except Exception:
-            pass
-
-    # -------------------------------------------------------------------------
-    # MQTT handlers
-    # -------------------------------------------------------------------------
+        if hasattr(self, "_mqtt"):
+            self._mqtt.stop()
+        if hasattr(self, "_workers"):
+            self._clear_board_state()
 
     def publish_response(self, payload: str) -> None:
-        """Publish a worker response on the shared response topic."""
         self._mqtt.publish(MQTT_RESPONSE_TOPIC, payload)
 
-    def clear_topics(self) -> None:
-        """Reset all MQTT topics to an 'idle' state (used when the board goes offline)."""
-        self._mqtt.publish(MQTT_API_CALL_TOPIC, IDLE_MQTT_STATE)
-        self._mqtt.publish(MQTT_GAME_ID_TOPIC, IDLE_MQTT_STATE)
-        self._mqtt.publish(MQTT_TOKEN_MAIN_TOPIC, IDLE_MQTT_STATE)
-        self._mqtt.publish(MQTT_TOKEN_OPP_TOPIC, IDLE_MQTT_STATE)
-        self._mqtt.publish(MQTT_STATUS_TOPIC, IDLE_MQTT_STATE)
-        self._mqtt.publish(MQTT_RESPONSE_TOPIC, IDLE_MQTT_STATE)
+    def _request_board_state(self) -> None:
+        self.publish_response(json.dumps({"type": "adapterReady"}))
 
-    def _on_mqtt_api_call(self, payload: str) -> None:
-        """Handle an API call request coming from MQTT.
-
-        The payload format is interpreted by :class:`lichess_components.LichessWorkerApi`.
-        """
-        self._worker_api.perform_api_call(payload)
+    def _read_token(self, payload: str) -> str:
+        if not payload or payload == IDLE_LICHESS_TOKEN:
+            return IDLE_LICHESS_TOKEN
+        data = json.loads(payload)
+        encrypted = data.get("token") if isinstance(data, dict) else None
+        if not isinstance(encrypted, str):
+            raise ValueError("Invalid token update")
+        return lh.decrypt_message(self._current_secret_key, encrypted) or IDLE_LICHESS_TOKEN
 
     def _on_mqtt_token_main(self, payload: str) -> None:
-        """Handle (encrypted) main account token updates.
-
-        When the token changes we:
-          - close all sessions/clients tied to that token
-          - stop workers that depend on it
-          - update the token and recreate clients/workers if the token is not idle
-        """
-        if payload and payload != IDLE_LICHESS_TOKEN:
-            data = json.loads(payload)                # convert JSON string -> Python dict
-            payload = data["token"]
-        # Decrypt token from MQTT payload (board sends encrypted token).
-        new_token = lh.decrypt_message(self._current_secret_key, payload)
-
-        # Short-circuit if token did not change.
-        if new_token == self._token_main:
-            return
-
-        self.log(
-            f"Token changed (main) in LichessApiHandler: {self._token_main} -> {new_token}"
-        )
-
-        # Close sessions/clients dependent on the main token.
-        self._clients.close(CLIENT_NAME_API_MAIN)
-        self._clients.close(CLIENT_NAME_BOARD_MAIN)
-
-        # Stop running workers that were using the previous token.
-        self._worker_event.stop_worker()
-        self._worker_board_main.stop_worker()
-
-        # Update stored token.
-        self._token_main = new_token
-
-        # Start new sessions/clients and restart workers if we have a real token.
-        if new_token != IDLE_LICHESS_TOKEN:
-            self._clients.set_token(CLIENT_NAME_API_MAIN, new_token, idle_token=IDLE_LICHESS_TOKEN)
-            self._clients.set_token(CLIENT_NAME_BOARD_MAIN, new_token, idle_token=IDLE_LICHESS_TOKEN)
-
-            # Update worker clients so subsequent calls/streams use the new sessions.            
-            self._worker_api.update_lichess_client_main(self._clients.get(CLIENT_NAME_API_MAIN), new_token)
-            self._worker_event.update_lichess_token(new_token)
-
-            # Event stream should be running for main token.
-            self._worker_event.run_worker()
-
-            self._worker_board_main.update_lichess_client(self._clients.get(CLIENT_NAME_BOARD_MAIN), new_token)
+        token = self._read_token(payload)
+        if token != self._token_main:
+            self.log("Lichess main account changed")
+            self._worker_api.stop_worker()
+            self._worker_api.update_lichess_client_main(None)
+            self._worker_event.stop_worker()
+            self._worker_board_main.stop_worker()
+            self._clients.close(CLIENT_NAME_API_MAIN)
+            self._clients.close(CLIENT_NAME_BOARD_MAIN)
+            self._token_main = token
+        self._start_ready_workers()
 
     def _on_mqtt_token_opponent(self, payload: str) -> None:
-        """Handle (encrypted) opponent token updates.
-
-        Similar to the main token handler, but only affects opponent API/board clients.
-        """
-        if payload and payload != IDLE_LICHESS_TOKEN:
-            data = json.loads(payload)                # convert JSON string -> Python dict
-            payload = data["token"]
-        # Decrypt token from MQTT payload.
-        new_token = lh.decrypt_message(self._current_secret_key, payload)
-
-        # Short-circuit if token did not change.
-        if new_token == self._token_opponent:
-            return
-
-        self.log(
-            f"Token changed (opponent) in LichessApiHandler: {self._token_opponent} -> {new_token}"
-        )
-
-        # Stop/close resources tied to the previous opponent token.
-        self._clients.close(CLIENT_NAME_API_OPPONENT)
-        self._clients.close(CLIENT_NAME_BOARD_OPPONENT)
-        self._worker_board_opponent.stop_worker()
-
-        # Update stored token.
-        self._token_opponent = new_token
-
-        # Start new sessions/clients if we have a real token.
-        if new_token != IDLE_LICHESS_TOKEN:
-            self._clients.set_token(CLIENT_NAME_API_OPPONENT, new_token, idle_token=IDLE_LICHESS_TOKEN)
-            self._clients.set_token(CLIENT_NAME_BOARD_OPPONENT, new_token, idle_token=IDLE_LICHESS_TOKEN)
-
-            self._worker_api.update_lichess_client_opponent(self._clients.get(CLIENT_NAME_API_OPPONENT), new_token)
-            self._worker_board_opponent.update_lichess_client(self._clients.get(CLIENT_NAME_BOARD_OPPONENT), new_token)
+        token = self._read_token(payload)
+        if token != self._token_opponent:
+            self.log("Lichess opponent account changed")
+            self._worker_api.update_lichess_client_opponent(None)
+            self._worker_board_opponent.stop_worker()
+            self._clients.close(CLIENT_NAME_API_OPPONENT)
+            self._clients.close(CLIENT_NAME_BOARD_OPPONENT)
+            self._token_opponent = token
+        self._start_ready_workers()
 
     def _on_mqtt_game_id(self, payload: str) -> None:
-        """Handle game-id updates.
-
-        A game-id change triggers (re)starting the board stream workers so they subscribe to
-        the new game stream.
-        """
+        refresh = False
+        game_id = IDLE_GAME_ID
         if payload and payload != IDLE_GAME_ID:
-            data = json.loads(payload)                # convert JSON string -> Python dict
-            payload = data["game_id"]
+            data = json.loads(payload)
+            game_id = data["game_id"]
+            refresh = data.get("refresh") is True
+            if not isinstance(game_id, str) or not game_id:
+                raise ValueError("Invalid game ID")
+        self._worker_api.update_game_id(game_id)
+        self._worker_board_main.update_game_id(game_id)
+        self._worker_board_opponent.update_game_id(game_id)
+        if refresh:
+            self._worker_board_main.stop_worker()
+        self._start_ready_workers()
 
-        # Short-circuit if game id did not change.
-        if payload == self._current_game_id:
+    def _on_mqtt_chessboard_status(self, payload: str) -> None:
+        if payload == STATUS_ONLINE:
+            self.log("Chessboard is online")
+            self._board_online = True
+            self._start_ready_workers()
+            if self._token_main == IDLE_LICHESS_TOKEN:
+                self._request_board_state()
+        elif payload == STATUS_OFFLINE:
+            self.log("Chessboard is offline in LichessApiHandler")
+            self._clear_board_state()
+
+    def _client_for(self, name, token):
+        client = self._clients.get(name)
+        if client is None and token != IDLE_LICHESS_TOKEN:
+            self._clients.set_token(name, token, idle_token=IDLE_LICHESS_TOKEN)
+            client = self._clients.get(name)
+        return client
+
+    def _start_ready_workers(self) -> None:
+        if not self._board_online:
             return
-
-        self.log(f"Game ID changed in LichessApiHandler: {self._current_game_id} -> {payload}")
-
-        # Update game id and inform all workers that depend on it.
-        self._current_game_id = payload
-
-        # Update API worker and board workers with the new game id.
-        self._worker_api.update_game_id(payload)
-        self._worker_board_main.update_game_id(payload)
-        self._worker_board_opponent.update_game_id(payload)
-
-        # Start board streams for the new game.
+        self._worker_api.update_lichess_client_main(self._client_for(CLIENT_NAME_API_MAIN, self._token_main))
+        self._worker_api.update_lichess_client_opponent(
+            self._client_for(CLIENT_NAME_API_OPPONENT, self._token_opponent)
+        )
+        self._worker_board_main.update_lichess_client(self._client_for(CLIENT_NAME_BOARD_MAIN, self._token_main))
+        self._worker_board_opponent.update_lichess_client(
+            self._client_for(CLIENT_NAME_BOARD_OPPONENT, self._token_opponent)
+        )
+        self._worker_event.update_lichess_token(self._token_main)
+        if self._worker_api.run_worker():
+            self.publish_response(json.dumps({"type": "mainTokenChanged", "status": "success"}))
+        self._worker_event.run_worker()
         self._worker_board_main.run_worker()
         self._worker_board_opponent.run_worker()
 
-    def _on_mqtt_chessboard_status(self, payload: str) -> None:
-        """Handle online/offline status of the physical chessboard."""
-        # Chessboard is online: (re)initialize sessions and start background streams.
-        if payload == STATUS_ONLINE:
-            self.log("Chessboard is online")
-            self._init_sessions_all()
-            # if the board is online, we run the api worker (even without berserk clients set)
-            self._worker_api.run_worker()
-            self._worker_event.run_worker()
-
-        # Chessboard is offline: stop all worker threads and clear MQTT topics.
-        elif payload == STATUS_OFFLINE:
-            self.log("Chessboard is offline in LichessApiHandler")
-            if self.is_any_thread_alive():
-                self.log("At least one thread is alive, stopping ...")
-                self._clients.close_all()
-                self._worker_api.stop_worker()
-                self._worker_event.stop_worker()
-                self._worker_board_main.stop_worker()
-                self._worker_board_opponent.stop_worker()
-            else:
-                self.log("No threads running")
-
-            self.clear_topics()
-
-    # -------------------------------------------------------------------------
-    # Session initialization helpers
-    # -------------------------------------------------------------------------
-
-    def _init_sessions_all(self) -> None:
-        """Ensure all Lichess clients exist for the currently stored tokens."""
-        self._clients.set_token(CLIENT_NAME_API_MAIN, self._token_main, idle_token=IDLE_LICHESS_TOKEN)
-        self._clients.set_token(CLIENT_NAME_API_OPPONENT, self._token_opponent, idle_token=IDLE_LICHESS_TOKEN)
-        self._clients.set_token(CLIENT_NAME_BOARD_MAIN, self._token_main, idle_token=IDLE_LICHESS_TOKEN)
-        self._clients.set_token(CLIENT_NAME_BOARD_OPPONENT, self._token_opponent, idle_token=IDLE_LICHESS_TOKEN)
-
-    # -------------------------------------------------------------------------
-    # Helper / introspection
-    # -------------------------------------------------------------------------
-
-    def is_any_thread_alive(self) -> bool:
-        """Return True if any worker thread is currently alive."""
-        return bool(
-            self._worker_api.is_any_thread_alive()
-            or self._worker_board_main.is_any_thread_alive()
-            or self._worker_board_opponent.is_any_thread_alive()
-            or self._worker_event.is_any_thread_alive()
-        )
+    def _clear_board_state(self) -> None:
+        self._board_online = False
+        for worker in self._workers:
+            worker.stop_worker()
+        self._token_main = IDLE_LICHESS_TOKEN
+        self._token_opponent = IDLE_LICHESS_TOKEN
+        self._worker_api.update_game_id(IDLE_GAME_ID)
+        self._worker_api.update_lichess_client_main(None)
+        self._worker_api.update_lichess_client_opponent(None)
+        for worker in (self._worker_board_main, self._worker_board_opponent):
+            worker.update_game_id(IDLE_GAME_ID)
+            worker.update_lichess_client(None)
+        self._worker_event.update_lichess_token(IDLE_LICHESS_TOKEN)
+        self._clients.close_all()
