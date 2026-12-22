@@ -245,6 +245,7 @@ class MqttGateway:
         """
         paho callback: invoked on every incoming message; routes to registered handlers.
         """
+        # Retained state can be restored at subscription time. Commands must arrive live.
         if msg.retain and msg.topic in self._ignore_retained:
             return
         payload = lh.payload_to_str(msg.payload)
@@ -274,6 +275,7 @@ class _StreamWorker:
     def is_any_thread_alive(self):
         return bool(self._thread and self._thread.is_alive())
 
+    # Each run gets its own stop event and the client or token active when it started.
     def _start(self, target, *args):
         with self._lock:
             if self._stop is not None and not self._stop.is_set() and self.is_any_thread_alive():
@@ -287,6 +289,7 @@ class _StreamWorker:
             if self._stop is not None:
                 self._stop.set()
 
+    # An old stream can yield once more after a restart. Only the current run may publish.
     def _publish_current(self, stop, event):
         with self._lock:
             if self._stop is stop and not stop.is_set() and self._publish is not None:
@@ -409,6 +412,7 @@ class LichessWorkerApi:
     def register_publish_function(self, publish_function):
         self._publish = publish_function
 
+    # The generation catches a switch away from a game and then back to the same ID.
     def update_game_id(self, game_id):
         with self._lock:
             if game_id != self._game_id:
@@ -431,6 +435,7 @@ class LichessWorkerApi:
             if self._main_client is None or self._requests is not None:
                 return False
             self._stop = threading.Event()
+            # Keep each run's queue with that run so a restart never consumes its old requests.
             self._requests = queue.Queue()
             self._thread = threading.Thread(
                 target=self._consume, args=(self._requests, self._stop), daemon=True
@@ -459,6 +464,7 @@ class LichessWorkerApi:
 
         with self._lock:
             game_id = data.get("game_id", self._game_id) if call_type in _GAME_CALLS else None
+            # Capture the sessions and game generation when the command enters the queue.
             request = _ApiRequest(
                 data, call_type, self._main_client, self._opponent_client, game_id, self._game_generation
             )
@@ -467,6 +473,7 @@ class LichessWorkerApi:
                 return
         self._move_result(request, "failed")
 
+    # Use identity for client sessions so a replacement invalidates queued calls.
     def _matches_context(self, request):
         if request.call_type in _GAME_CALLS and (
             request.game_id in (None, "", self._idle_game_id)
@@ -504,6 +511,7 @@ class LichessWorkerApi:
                     self._move_result(request, "unknown")
                 continue
 
+            # The account or game may have changed while the HTTP call was in flight.
             with self._lock:
                 if stop.is_set() or not self._matches_context(request):
                     continue
@@ -511,6 +519,7 @@ class LichessWorkerApi:
                     self._publish(response)
                 self._move_result(request, "success")
 
+    # The firmware correlates this API reply by request ID and commits via the board stream.
     def _move_result(self, request, status):
         if request.call_type in _MOVE_CALLS and self._publish is not None:
             self._publish(json.dumps({

@@ -102,6 +102,7 @@ struct TableState {
         unsigned char source_index , target_index;
         AvailableMoveIterator* next = nullptr;
     };
+    // The list is derived from this position. Copies carry the board and rule state only.
     AvailableMoveIterator *first = nullptr , *last = nullptr;
     
     void operator=( const TableState& other ){
@@ -301,6 +302,7 @@ bool            get_table_state( const char* fen_string , TableState* ptr_table_
     }
     table_state.en_passant_index = en_passant_square;
     
+    // Parse the two complete decimal fields and reject trailing non-space characters.
     const char* end = fen_string + string_size - 1;
     const char* clock = fen_string + string_iterator;
     if (clock == end || *clock != ' ') return false;
@@ -369,6 +371,7 @@ void            get_notation_from_index( int index , char* str ){
     }
     str[1] = (8-y) + 48;
 }
+// FEN uses uppercase for White and lowercase for Black. The board display uses 0 for empty.
 char piece_symbol(int square) {
     char symbol;
     switch (square & ~(COLOR_WHITE | COLOR_BLACK)) {
@@ -383,6 +386,7 @@ char piece_symbol(int square) {
     return square & COLOR_BLACK ? symbol - 'A' + 'a' : symbol;
 }
 
+// The returned pointer refers to a shared buffer overwritten by the next serialization.
 const char*     to_fen_string( const TableState* ptr_table_state ){
     int string_iterator = 0;
     for( int y = 0 ; y < 8 ; y++ )
@@ -453,6 +457,8 @@ const char*     to_fen_string( const TableState* ptr_table_state ){
 
     return buff;
 }
+// Find the rook for a king moving two files from its home square with a clear path.
+// is_move_invalid checks castling rights and attacked squares separately.
 int castling_rook_index(const TableState &position, int from, int to) {
     const int king = position.map[from];
     if (!(king & TYPE_KING)) return -1;
@@ -468,6 +474,7 @@ int castling_rook_index(const TableState &position, int from, int to) {
     return rook;
 }
 
+// Resolve the opposing pawn behind the empty target square recorded by the double step.
 int en_passant_capture_index(const TableState &position, int from, int to) {
     const int piece = position.map[from];
     if (!(piece & TYPE_PAWN) || to != position.en_passant_index || position.map[to]) return -1;
@@ -506,6 +513,7 @@ TableState      apply_move( const TableState* ptr_table_state , int source_index
             if( source_index == 7 ) ret.black_king_castling = false;
         }
     }
+    // Capturing a rook on its home square also removes the opponent's corresponding right.
     if( target_square & TYPE_ROOK ){
         if( target_square & COLOR_WHITE ){
             if(target_index == 56) ret.white_queen_castling = false;
@@ -548,6 +556,7 @@ TableState      apply_move( const TableState* ptr_table_state , int source_index
         if( promoting ) ret.map[target_index] = promotion_unit + (source_square&(COLOR_WHITE+COLOR_BLACK));
     }
 
+    // The passed-over square is available to the opponent for one turn after a double step.
     ret.en_passant_index = -1;
     if (source_square & TYPE_PAWN) {
         const bool white = source_square & COLOR_WHITE;
@@ -558,6 +567,7 @@ TableState      apply_move( const TableState* ptr_table_state , int source_index
         }
     }
 
+    // The rook lands on the square the king crossed.
     const int rook = castling_rook_index(old_state, source_index, target_index);
     if (rook >= 0) {
         const int rook_target = (source_index + target_index) / 2;
@@ -888,6 +898,7 @@ bool            is_check_mate( const char* fen_string ){
 }
 
 DRAW_REASON     get_draw_reason( TableState* ptr_table_state ){
+    // Checkmate on the final halfmove takes precedence over the 75-move draw.
     if (ptr_table_state->half_move_clock >= 150) {
         return is_check_mate(ptr_table_state) ? DRAW_REASON::NO_DRAW : DRAW_REASON::SEVENTYFIVE_MOVES;
     }
@@ -909,6 +920,7 @@ DRAW_REASON     get_draw_reason( TableState* ptr_table_state ){
         }
     }
     const int bishops = bishops_on_light_squares + bishops_on_dark_squares;
+    // Recognize bare kings, a lone minor piece, or bishops confined to one square color.
     if (!has_pawn_rook_or_queen &&
         (bishops + knights <= 1 ||
          (knights == 0 && (bishops_on_light_squares == 0 || bishops_on_dark_squares == 0)))) {

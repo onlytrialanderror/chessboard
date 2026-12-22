@@ -104,9 +104,11 @@ class LichessApiHandler(hass.Hass):
         self._mqtt.publish(MQTT_RESPONSE_TOPIC, payload)
 
     def _request_board_state(self) -> None:
+        # Ask the firmware to resend its selections after an adapter restart or reconnect.
         self.publish_response(json.dumps({"type": "adapterReady"}))
 
     def _read_token(self, payload: str) -> str:
+        # Normalize the empty or idle selection before starting any account workers.
         if not payload or payload == IDLE_LICHESS_TOKEN:
             return IDLE_LICHESS_TOKEN
         data = json.loads(payload)
@@ -152,6 +154,7 @@ class LichessApiHandler(hass.Hass):
         self._worker_board_main.update_game_id(game_id)
         self._worker_board_opponent.update_game_id(game_id)
         if refresh:
+            # Restarting the main board stream requests a full snapshot for the same game ID.
             self._worker_board_main.stop_worker()
         self._start_ready_workers()
 
@@ -167,12 +170,14 @@ class LichessApiHandler(hass.Hass):
             self._clear_board_state()
 
     def _client_for(self, name, token):
+        # Reuse an existing session for this worker role until the account changes.
         client = self._clients.get(name)
         if client is None and token != IDLE_LICHESS_TOKEN:
             self._clients.set_token(name, token, idle_token=IDLE_LICHESS_TOKEN)
             client = self._clients.get(name)
         return client
 
+    # Each incoming status, token or game ID update can complete the prerequisites.
     def _start_ready_workers(self) -> None:
         if not self._board_online:
             return
@@ -191,6 +196,7 @@ class LichessApiHandler(hass.Hass):
         self._worker_board_main.run_worker()
         self._worker_board_opponent.run_worker()
 
+    # Stop old runs before releasing sessions so they cannot publish stale board state.
     def _clear_board_state(self) -> None:
         self._board_online = False
         for worker in self._workers:

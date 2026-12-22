@@ -2314,6 +2314,7 @@ script:
           id(timer_black).update();
           id(redraw_displays).execute();
 
+  # Debit the local clock before a turn change. Online, the server history controls the active clock.
   - id: settle_clock
     then:
       - lambda: |-
@@ -2483,6 +2484,7 @@ script:
             }
           }
 
+  # Recheck the starting arrangement after the delay in case pieces are still being set down.
   - id: reset_at_initial_position
     mode: restart
     then:
@@ -2602,6 +2604,7 @@ script:
 
           id(last_move_pgn_sensor).update();
 
+  # Seed repetition tracking from the same starting position used by the validator.
   - id: reset_board_position
     then:
       - lambda: |-
@@ -2715,10 +2718,12 @@ script:
           if (online) {
             if (!id(lichess_snapshot_ready) || !id(lichess_pending_move).empty()) return;
             const size_t played = id(lichess_played_moves).size();
+            // At the end of the server list, submit the preview and wait for confirmation.
             if (played == id(lichess_server_moves).size()) {
               id(lichess_make_move).execute();
               return;
             }
+            // A server-confirmed move can be committed once its UCI matches the preview.
             if (played > id(lichess_server_moves).size() ||
                 id(lichess_server_moves)[played] != preview->uci) return;
           } else {
@@ -2727,6 +2732,7 @@ script:
           }
 
           auto &position = chessboard_logic::game_position().committed;
+          // Save the mover and move number before replacing the position for PGN and the clock.
           const bool white_moved = chessboard_logic::white_to_move(position);
           const int fullmove = position.move_counter;
           auto &last_move = white_moved ? id(last_move_white) : id(last_move_black);
@@ -2740,6 +2746,7 @@ script:
             id(lichess_played_moves).push_back(last_move);
           } else {
             auto &history = id(fen_position_history);
+            // A pawn move or capture makes earlier positions unreachable.
             if (position.half_move_clock == 0) history.clear();
             history.push_back(chessboard_logic::repetition_key(position));
             if (result[0] == '\0' && std::count(history.begin(), history.end(), history.back()) >= 5) {
@@ -2770,6 +2777,7 @@ script:
   - id: claim_repetition_draw
     then:
       - lambda: |-
+          // A claim applies to the current committed position, including while paused.
           if (id(lichess_game_running) || id(game_finished) ||
               (!id(game_running) && !id(game_paused))) return;
           const auto &history = id(fen_position_history);
@@ -2781,6 +2789,7 @@ script:
                 "{\"n_lines\": 1, \"line_0\": \"No repetition draw\"}", "both", 1500);
           }
 
+  # Restore the committed board and PGN display if local play was showing a preview.
   - id: clear_staged_move
     then:
       - lambda: |-
@@ -2799,6 +2808,8 @@ script:
           const bool online = id(lichess_game_running);
           const auto &position = chessboard_logic::game_position().committed;
           const bool white = chessboard_logic::white_to_move(position);
+          // A remote opponent's move comes from the server list. With both players at
+          // the board, their clock buttons can also submit moves on their own turns.
           const std::string_view expected = online ? id(current_move_uci_lichess) : std::string_view{};
           if (online && expected.empty() && !id(lichess_opponent_at_board) &&
               white != id(lichess_is_my_color_white)) return;
@@ -3221,6 +3232,7 @@ script:
           id(lichess_pending_wait_at) = millis();
           id(lichess_rechecking_pending) = false;
 
+  # A refresh asks the adapter to restart the board stream and return a full game snapshot.
   - id: lichess_sync_game
     parameters:
       refresh: bool
@@ -3236,6 +3248,7 @@ script:
           id(lichess_last_sync_request) = millis();
           id(mqtt_client)->publish("chessboard/game_id", payload);
 
+  # Drop the old game's histories and pending requests before tracking another game.
   - id: lichess_reset_sync
     then:
       - lambda: |-
@@ -3250,6 +3263,7 @@ script:
           id(lichess_restore_before_retry) = false;
           id(lichess_rechecking_pending) = false;
 
+  # Keep the committed position and wait for the player to restore its physical occupancy.
   - id: lichess_reject_move
     then:
       - lambda: |-
@@ -3263,6 +3277,7 @@ script:
           id(display_message_black) = id(display_message_white);
           id(oled_show_page_message).execute();
 
+  # Rebuild the physical position from the start by replaying the retained server history.
   - id: lichess_restore_initial_position
     then:
       - lambda: |-
@@ -3289,6 +3304,7 @@ script:
           if (id(lichess_resync_required) || id(lichess_restore_before_retry)) return;
           const size_t played = id(lichess_played_moves).size();
           const auto &confirmed = id(lichess_server_moves);
+          // The first missing move is the next one the player must reproduce on the board.
           const std::string next = played < confirmed.size() ? confirmed[played] : "";
           const bool changed = next != id(current_move_uci_lichess);
           id(current_move_uci_lichess) = next;
@@ -3314,6 +3330,7 @@ script:
           id(beep_short).execute();
           id(redraw_displays).execute();
 
+  # Finish only the matching active game, as either Lichess stream can report the result.
   - id: lichess_finish_game
     parameters:
       game_id: string
@@ -3343,6 +3360,7 @@ script:
           result: !lambda return result;
           reason: !lambda return reason;
 
+  # Recheck the game ID after the delay before sending a claim for a disconnected opponent.
   - id: lichess_claim_after_delay
     mode: restart
     parameters:
@@ -3386,6 +3404,7 @@ script:
           id(lichess_server_moves).swap(confirmed);
           const auto &server_moves = id(lichess_server_moves);
 
+          // A takeback can invalidate the physical history. Start replay again from the initial position.
           if (!aligned && !terminal) {
             id(lichess_resync_required) = true;
             id(lichess_restore_before_retry) = false;
@@ -3402,6 +3421,8 @@ script:
             return;
           }
 
+          // The board stream confirms the pending move at its expected index. A different
+          // move or a fresh recovery snapshot without it triggers restoration.
           if (aligned && !id(lichess_pending_move).empty()) {
             if (next_index < server_moves.size() && server_moves[next_index] == id(lichess_pending_move)) {
               id(lichess_pending_move).clear();
@@ -3622,6 +3643,7 @@ script:
               id(lichess_sync_game).execute(true);
             }
 
+            // Match late replies to the active request. Success is confirmed by the board stream.
             if (root["type"] == "moveResult" && id(lichess_game_running) &&
                 root["id"].as<std::string>() == id(lichess_game_id).state &&
                 !id(lichess_pending_request).empty() &&

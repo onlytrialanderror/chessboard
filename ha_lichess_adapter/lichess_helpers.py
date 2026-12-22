@@ -155,8 +155,10 @@ def reduce_response_board(gid, event):
     event_type = event.get("type")
     if event_type in {"gameState", "gameFull"}:
         state = event.get("state", {}) if event_type == "gameFull" else event
+        # Preserve the full move list in a consistent format for firmware prefix checks.
         moves = (state.get("moves") or "").split()
 
+        # berserk can return clock values as timedeltas. The firmware expects milliseconds.
         def milliseconds(field):
             value = state.get(field)
             if isinstance(value, timedelta):
@@ -344,6 +346,7 @@ def createGame(json_data, lichess_client, lichess_client_opponent, self_log=defa
                 kind = "challenge"
             if isinstance(resource_id, str) and len(resource_id) == 8:
                 response.update(kind=kind, id=resource_id, status="success", error="")
+                # A failed auto-accept still leaves the successfully created challenge pending.
                 if kind == "challenge" and json_data.get("otb") == "yes" and lichess_client_opponent is not None:
                     try:
                         lichess_client_opponent.challenges.accept(resource_id)

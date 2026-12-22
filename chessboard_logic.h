@@ -16,12 +16,14 @@
 namespace chessboard_logic {
 
 inline void debit_clock(uint32_t now, uint32_t &last_update, uint32_t &remaining) {
+    // Unsigned subtraction keeps elapsed time valid across a millis() wrap.
     const uint32_t elapsed = now - last_update;
     last_update = now;
     remaining = elapsed < remaining ? remaining - elapsed : 0;
 }
 
 inline std::string format_clock(uint32_t remaining) {
+    // Show 00:01 for the final partial second. The clock reaches 00:00 at zero.
     const unsigned seconds = remaining / 1000 + (remaining % 1000 != 0);
     char buffer[16];
     std::snprintf(buffer, sizeof(buffer), "%02u:%02u", seconds / 60, seconds % 60);
@@ -29,6 +31,7 @@ inline std::string format_clock(uint32_t remaining) {
 }
 
 inline const chess_validator::TableState &starting_position() {
+    // Parse the starting FEN once and reuse it for board checks and game resets.
     static const auto position = [] {
         chess_validator::TableState initial;
         chess_validator::get_table_state("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
@@ -43,9 +46,11 @@ inline bool white_to_move(const chess_validator::TableState &position) {
 }
 
 inline bool has_played_moves(const chess_validator::TableState &position) {
+    // White's first move changes the turn. The fullmove number advances after Black's reply.
     return position.move_counter > 1 || !white_to_move(position);
 }
 
+// Hall sensors report color and occupancy. The position model tracks piece types.
 inline int occupied_color(int square) {
     if (square & chess_validator::COLOR_WHITE) return 1;
     if (square & chess_validator::COLOR_BLACK) return -1;
@@ -61,15 +66,19 @@ inline bool matches_board(const chess_validator::TableState &position,
 }
 
 struct BoardChanges {
+    // from and to retain the last changed squares for the moving side. They identify
+    // a single piece only when there is one departure and one arrival.
     int from = -1;
     int to = -1;
     int king_from = -1;
     int departures = 0;
     int arrivals = 0;
     int changed_squares = 0;
+    // Net change in total occupancy. Adding pieces gives a negative value.
     int pieces_removed = 0;
 
     bool looks_like_reset() const {
+        // Large disturbances during local play are treated as clearing or resetting the board.
         return pieces_removed < -2 || pieces_removed > 4 || changed_squares > 6;
     }
 };
@@ -85,6 +94,7 @@ inline BoardChanges compare_board(const chess_validator::TableState &position,
 
         ++changes.changed_squares;
         changes.pieces_removed += (before != 0) - (after != 0);
+        // A capture counts as an arrival on a square previously occupied by the opponent.
         if (before == mover) {
             changes.from = square;
             ++changes.departures;
@@ -99,6 +109,7 @@ inline BoardChanges compare_board(const chess_validator::TableState &position,
 }
 
 struct BoardMove {
+    // Fully computed candidate position and the fields needed if firmware commits it.
     chess_validator::TableState position;
     std::string uci;
     std::string pgn;
@@ -106,6 +117,7 @@ struct BoardMove {
 };
 
 struct GamePosition {
+    // store_move promotes the preview to the confirmed position after local or server confirmation.
     chess_validator::TableState committed = starting_position();
     std::optional<BoardMove> preview;
 };
@@ -142,6 +154,8 @@ inline std::string move_pgn(const chess_validator::TableState &before, const std
     return pgn;
 }
 
+// Reject incomplete sensor patterns without setting a rule error. When a complete
+// candidate fails the rule check, reason tells the firmware what to show on the OLED.
 inline std::optional<BoardMove> prepare_board_move(
     const chess_validator::TableState &before, const std::array<int, 64> &observed,
     const BoardChanges &changes, char promotion_piece, std::string_view expected_uci,
@@ -151,6 +165,8 @@ inline std::optional<BoardMove> prepare_board_move(
     int from = changes.from;
     int to = changes.to;
     if (changes.departures == 2 && changes.arrivals == 2 && changes.king_from >= 0) {
+        // For castling, the two moved pieces must match one of the king's castling destinations.
+        // The full occupancy check below also verifies the rook's move.
         from = changes.king_from;
         const int mover = occupied_color(before.map[from]);
         to = -1;
@@ -181,10 +197,13 @@ inline std::optional<BoardMove> prepare_board_move(
     get_notation_from_index(from, uci.data());
     get_notation_from_index(to, uci.data() + 2);
     if (pawn && to / 8 == (white_to_move(before) ? 0 : 7)) {
+        // Sensors cannot distinguish promotion pieces. A server replay supplies its own choice.
         uci += expected_uci.size() == 5 ? expected_uci[4] : promotion_piece;
     }
     if (!expected_uci.empty() && uci != expected_uci) return std::nullopt;
 
+    // Compare the entire projected board, including any moved rook or captured pawn.
+    // This also rejects unrelated changes and leaves the confirmed position untouched.
     const auto after = apply_move(&before, uci.c_str());
     if (!matches_board(after, observed)) return std::nullopt;
     BoardMove move{after, uci, move_pgn(before, uci, from, to, rook, captured)};
@@ -207,6 +226,7 @@ inline std::optional<BoardMove> prepare_board_move(
     return move;
 }
 
+// Validate the wire format of a move independently of the position on the board.
 inline bool is_uci_move(std::string_view move) {
     if (move.size() != 4 && move.size() != 5) return false;
     const auto square = [](char file, char rank) {
@@ -217,6 +237,7 @@ inline bool is_uci_move(std::string_view move) {
 }
 
 inline bool parse_move_history(std::string_view text, std::vector<std::string> &moves) {
+    // Replace the caller's history only after validating the whole snapshot.
     std::vector<std::string> parsed;
     while (!text.empty()) {
         const auto end = text.find(' ');
@@ -230,6 +251,7 @@ inline bool parse_move_history(std::string_view text, std::vector<std::string> &
     return true;
 }
 
+// Any server moves after this prefix still need to be applied on the physical board.
 inline bool is_move_history_prefix(const std::vector<std::string> &played,
                                    const std::vector<std::string> &confirmed) {
     return played.size() <= confirmed.size() &&
@@ -237,6 +259,7 @@ inline bool is_move_history_prefix(const std::vector<std::string> &played,
 }
 
 inline const char *lichess_result(std::string_view winner, std::string_view status) {
+    // The board stream uses w/b and the account event uses the PGN result.
     if (winner == "w" || winner == "1-0") return "1-0";
     if (winner == "b" || winner == "0-1") return "0-1";
     if (status == "draw" || status == "stalemate" || status == "timeout" || status == "outoftime")
@@ -250,10 +273,13 @@ inline const char *lichess_time_result(std::string_view result, std::string_view
 }
 
 inline std::string repetition_key(const chess_validator::TableState &position) {
+    // Repetition depends on placement, turn and legal move rights. Drop both FEN counters.
     const std::string fen = chess_validator::to_fen_string(&position);
     const auto counters = fen.rfind(' ', fen.rfind(' ') - 1);
     const auto en_passant = fen.rfind(' ', counters - 1);
     if (position.en_passant_index >= 0) {
+        // Keep the en passant target only when a legal capture exists. A pinned
+        // adjacent pawn, for example, does not make the positions distinct.
         const int to = position.en_passant_index;
         const int from_rank = to / 8 + (position.next_color_to_play == chess_validator::COLOR_WHITE ? 1 : -1);
         for (const int file : {to % 8 - 1, to % 8 + 1}) {
