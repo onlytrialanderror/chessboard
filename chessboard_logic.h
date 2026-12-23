@@ -110,6 +110,34 @@ inline BoardChanges compare_board(const chess_validator::TableState &position,
     return changes;
 }
 
+struct CastlingObservation {
+    int king_destination = -1;
+    int rook_origin = -1;
+
+    bool observe_misplaced_rook(const chess_validator::TableState &position,
+                                const std::array<int, 64> &observed, const BoardChanges &changes) {
+        const int mover = white_to_move(position) ? 1 : -1;
+        if (king_destination >= 0 && observed[king_destination] != mover) {
+            *this = {};
+        }
+        if (changes.changed_squares != 2 || changes.departures != 1 || changes.arrivals != 1) return false;
+
+        // An isolated two-file king step shows which piece reached the destination.
+        // Keep that observation while the rook is in hand or placed on the wrong square.
+        if (changes.king_from >= 0) {
+            const int rook = chess_validator::castling_rook_index(position, changes.king_from, changes.to);
+            if (rook >= 0) {
+                king_destination = changes.to;
+                rook_origin = rook;
+            }
+        }
+
+        // A rook placed on the king's old square can otherwise look like a rook
+        // move onto the king's destination because the sensors only report color.
+        return changes.from == rook_origin && changes.to == king_destination;
+    }
+};
+
 struct BoardMove {
     // Fully computed candidate position and the fields needed if firmware commits it.
     chess_validator::TableState position;
@@ -122,6 +150,7 @@ struct GamePosition {
     // store_move promotes the preview to the confirmed position after local or server confirmation.
     chess_validator::TableState committed = starting_position();
     std::optional<BoardMove> preview;
+    CastlingObservation castling;
 };
 
 inline GamePosition &game_position() {
@@ -173,6 +202,26 @@ inline std::string move_pgn(const chess_validator::TableState &before, const std
         pgn += static_cast<char>(std::toupper(uci[4]));
     }
     return pgn;
+}
+
+inline char move_check_suffix(chess_validator::TableState &after) {
+    using namespace chess_validator;
+    if (!is_king_in_check(&after, after.next_color_to_play)) return '\0';
+    return is_check_mate(&after) ? '#' : '+';
+}
+
+// Format the next server move from the position before it is played on the board.
+inline std::string move_san(const chess_validator::TableState &before, const std::string &uci) {
+    using namespace chess_validator;
+    if (is_move_invalid(&before, uci.c_str()) != VALID) return {};
+
+    const int from = get_index_from_notation(uci.c_str());
+    const int to = get_index_from_notation(uci.c_str() + 2);
+    auto san = move_pgn(before, uci, from, to, castling_rook_index(before, from, to),
+                        en_passant_capture_index(before, from, to), true);
+    auto after = apply_move(&before, uci.c_str());
+    if (const char suffix = move_check_suffix(after)) san += suffix;
+    return san;
 }
 
 // Reject incomplete sensor patterns without setting a rule error. When a complete
@@ -235,15 +284,11 @@ inline std::optional<BoardMove> prepare_board_move(
 
     BoardMove move{after, uci, move_pgn(before, uci, from, to, rook, captured, check_rules)};
     if (check_rules) {
-        if (is_king_in_check(&move.position, move.position.next_color_to_play)) {
-            if (is_check_mate(&move.position)) {
-                move.pgn += '#';
-                move.result = white_to_move(before) ? "1-0" : "0-1";
-            } else {
-                move.pgn += '+';
-            }
-        }
-        if (move.result[0] == '\0' && get_draw_reason(&move.position) != NO_DRAW) {
+        const char suffix = move_check_suffix(move.position);
+        if (suffix) move.pgn += suffix;
+        if (suffix == '#') {
+            move.result = white_to_move(before) ? "1-0" : "0-1";
+        } else if (get_draw_reason(&move.position) != NO_DRAW) {
             move.result = "1/2-1/2";
         }
     }

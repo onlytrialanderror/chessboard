@@ -83,6 +83,8 @@ The firmware and validator share `TableState`. `apply_move` moves the pieces and
 | En passant | The moving pawn reaches the en passant target, and the opposing pawn disappears from the adjacent square. |
 | Promotion | The occupancy shows a pawn move to the last rank. The piece type comes from the `Promotion to` setting or the suffix of an expected Lichess move, such as `a7a8n`. |
 
+When a scan sees the king on its castling destination while the rook is still on its original square, the firmware remembers the king's move. If the rook then ends up on the king's old square, the board keeps the LED red and displays `Finish castling`. If both pieces move between scans, that final pattern has the same occupancy as an ordinary rook move.
+
 While a piece is in the player's hand, the readings usually describe an incomplete move. During play, blue indicates the side to move, green indicates a recognized valid move, and red indicates a position change without a valid candidate. The OLED can also show the reason for an illegal move. Disabling `Move validator` in local play allows simple free moves that the sensors can still recognize. Rule checks remain active for an expected Lichess move. [Move recognition and special moves](../chessboard_logic.h) · [LED and OLED scripts](../chessboard.yaml)
 
 ### FEN, UCI, and PGN example
@@ -153,7 +155,7 @@ The API response and the board stream update can arrive in either order. The fir
 
 ### Opponent moves and recovery
 
-When the server move list is longer than the list of moves already made on the physical board, `lichess_show_next_move` displays the next UCI move with `Play on board`. Once the sensor readings match the resulting position for that exact move, `store_move` commits it automatically. After reconnecting, the same process lets the player catch up with multiple moves already recorded by the server.
+When the server move list is longer than the list of moves already made on the physical board, `lichess_show_next_move` displays the next move in SAN on one large line. SAN uses the last confirmed position to distinguish pieces that can reach the same square, as in `Rad1`. The firmware tracks the original UCI move for matching the sensor readings. If SAN cannot be calculated from the confirmed position, the display falls back to UCI. Once the sensor readings match the resulting position, `store_move` commits it automatically. After reconnecting, the same process lets the player catch up with multiple moves already recorded by the server.
 
 | Situation | Firmware behavior |
 | --- | --- |
