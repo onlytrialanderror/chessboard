@@ -120,6 +120,7 @@ class LichessApiHandler(hass.Hass):
     def _on_mqtt_token_main(self, payload: str) -> None:
         token = self._read_token(payload)
         if token != self._token_main:
+            # Retire pending work and the main streams before installing the new account.
             self.log("Lichess main account changed")
             self._worker_api.stop_worker()
             self._worker_api.update_lichess_client_main(None)
@@ -150,6 +151,7 @@ class LichessApiHandler(hass.Hass):
             refresh = data.get("refresh") is True
             if not isinstance(game_id, str) or not game_id:
                 raise ValueError("Invalid game ID")
+        # Record the same target in the API queue and both streams before starting a worker.
         self._worker_api.update_game_id(game_id)
         self._worker_board_main.update_game_id(game_id)
         self._worker_board_opponent.update_game_id(game_id)
@@ -189,6 +191,7 @@ class LichessApiHandler(hass.Hass):
         self._worker_board_opponent.update_lichess_client(
             self._client_for(CLIENT_NAME_BOARD_OPPONENT, self._token_opponent)
         )
+        # Account events need only the main account. Board streams also require an active game ID.
         self._worker_event.update_lichess_token(self._token_main)
         if self._worker_api.run_worker():
             self.publish_response(json.dumps({"type": "mainTokenChanged", "status": "success"}))

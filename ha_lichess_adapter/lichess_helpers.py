@@ -364,79 +364,49 @@ def withdrawTournament(json_data, lichess_client, self_log=default_log):
 
 
 def joinTournamentByName(json_data, lichess_client, self_log=default_log):
-    """
-    Join an official Lichess arena tournament by matching name and clock settings.
+    """Match an official arena and report whether Lichess accepted the join."""
+    result = {"type": "tournamentJoinedByName", "id": "", "starts_in": "-", "status": "failed"}
+    try:
+        # A category can be absent when there are no tournaments in that state.
+        tournaments = lichess_client.tournaments.get().get(json_data.get("tournamentStatus"), [])
+        for tournament in tournaments:
+            if (
+                tournament["fullName"] == json_data.get("tournamentName")
+                and tournament["createdBy"] == "lichess"
+                and tournament["system"] == "arena"
+                and tournament["clock"]["limit"] == json_data.get("limit")
+                and tournament["clock"]["increment"] == json_data.get("increment")
+            ):
+                tournament_id = tournament["id"]
+                if not isinstance(tournament_id, str) or len(tournament_id) != 8:
+                    continue
+                minutes = (tournament["startsAt"] - datetime.now(timezone.utc)).total_seconds() / 60
+                lichess_client.tournaments.join_arena(tournament_id=tournament_id, should_pair_immediately=True)
+                result.update(id=tournament_id, starts_in=f"{minutes:.2f}min", status="success")
+                break
+    except Exception as error:
+        # The board is waiting for a response even if fetching or joining the arena fails.
+        self_log(f"Join arena by name failed ({type(error).__name__})", level="WARNING")
+    return json.dumps(result)
 
-    Returns a JSON string with join status and the time until start (minutes).
-    """
-
-    all_tournaments = lichess_client.tournaments.get()
-
-    starts_in = "-"
-    tournament_id = ""
-    for tournament in all_tournaments[json_data.get("tournamentStatus")]:
-        if self_log:
-            self_log("Tournament: " + tournament["fullName"])
-        if (
-            tournament["fullName"] == json_data.get("tournamentName")
-            and tournament["createdBy"] == "lichess"
-            and tournament["system"] == "arena"
-            and tournament["clock"]["limit"] == json_data.get("limit")
-            and tournament["clock"]["increment"] == json_data.get("increment")
-        ):
-            difference_minutes = (tournament["startsAt"] - datetime.now(timezone.utc)).total_seconds() / 60
-            tournament_id = tournament["id"]
-            starts_in = f"{difference_minutes:.2f}min"
-            break
-
-    if len(tournament_id) == 8:
-        if self_log:
-            self_log("Joining arena tournament: " + tournament_id)
-        lichess_client.tournaments.join_arena(
-            tournament_id=tournament_id, should_pair_immediately=True
-        )
-        data = {
-            "type": "tournamentJoinedByName",
-            "id": tournament_id,
-            "starts_in": starts_in,
-            "status": "success",
-        }
-    else:
-        data = {
-            "type": "tournamentJoinedByName",
-            "id": tournament_id,
-            "starts_in": "-",
-            "status": "failed",
-        }
-
-    return json.dumps(data)
 
 def joinTournamentById(json_data, lichess_client, self_log=default_log):
-    """
-    Join an arena tournament by its id.
-
-    Returns a JSON string with join status.
-    """
+    """Rejoin an arena while keeping the result type and requested ID consistent."""
     tournament_id = json_data.get("id")
-    if len(tournament_id) == 8:
-        lichess_client.tournaments.join_arena(
-            tournament_id=tournament_id, should_pair_immediately=True
-        )
-        data = {
-            "type": "tournamentJoinedById",
-            "id": tournament_id,
-            "starts_in": "-",
-            "status": "success",
-        }
-    else:
-        data = {
-            "type": "tournamentJoinedByName",
-            "id": tournament_id,
-            "starts_in": "-",
-            "status": "failed",
-        }
+    result = {
+        "type": "tournamentJoinedById",
+        "id": tournament_id if isinstance(tournament_id, str) else "",
+        "starts_in": "-",
+        "status": "failed",
+    }
+    if isinstance(tournament_id, str) and len(tournament_id) == 8:
+        try:
+            lichess_client.tournaments.join_arena(tournament_id=tournament_id, should_pair_immediately=True)
+            result["status"] = "success"
+        except Exception as error:
+            self_log(f"Join arena by ID failed ({type(error).__name__})", level="WARNING")
+    return json.dumps(result)
 
-    return json.dumps(data)
 
 def acceptChallenge(json_data, lichess_client, self_log=default_log):
     """A completed API call indicates success even when Berserk returns None."""

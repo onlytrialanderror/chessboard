@@ -15,6 +15,8 @@
 
 namespace chessboard_logic {
 
+using chess_validator::is_uci_move;
+
 inline void debit_clock(uint32_t now, uint32_t &last_update, uint32_t &remaining) {
     // Unsigned subtraction keeps elapsed time valid across a millis() wrap.
     const uint32_t elapsed = now - last_update;
@@ -129,7 +131,7 @@ inline GamePosition &game_position() {
 }
 
 inline std::string move_pgn(const chess_validator::TableState &before, const std::string &uci,
-                            int from, int to, int rook, int captured) {
+                            int from, int to, int rook, int captured, bool check_rules) {
     using namespace chess_validator;
     if (rook >= 0) return to > from ? "O-O" : "O-O-O";
 
@@ -137,13 +139,32 @@ inline std::string move_pgn(const chess_validator::TableState &before, const std
     const char symbol = std::toupper(piece_symbol(piece));
     const bool pawn = piece & TYPE_PAWN;
     const bool capture = before.map[to] || captured >= 0;
-    const bool single_queen = (piece & TYPE_QUEEN) &&
-        std::count(std::begin(before.map), std::end(before.map), piece) == 1;
     std::string pgn;
     if (!pawn) pgn += symbol;
-    // Keep the board's long notation for pieces that may need a source square.
-    if ((pawn && capture) || (!pawn && !(piece & (TYPE_KING | TYPE_BISHOP)) && !single_queen)) {
-        pgn.append(uci, 0, 2);
+
+    if (!check_rules) {
+        // Free play can produce moves with no legal SAN. Keep its original coordinate notation.
+        const bool single_queen = (piece & TYPE_QUEEN) &&
+            std::count(std::begin(before.map), std::end(before.map), piece) == 1;
+        if ((pawn && capture) || (!pawn && !(piece & (TYPE_KING | TYPE_BISHOP)) && !single_queen))
+            pgn.append(uci, 0, 2);
+    } else if (pawn) {
+        if (capture) pgn += uci[0];
+    } else if (!(piece & TYPE_KING)) {
+        // SAN uses the shortest origin that distinguishes this move from other legal
+        // moves by the same piece type. An alternative pinned piece does not count.
+        bool ambiguous = false;
+        bool same_file = false;
+        bool same_rank = false;
+        for (int other = 0; other < 64; ++other) {
+            if (other == from || before.map[other] != piece ||
+                is_move_invalid(&before, other, to) != VALID) continue;
+            ambiguous = true;
+            same_file |= other % 8 == from % 8;
+            same_rank |= other / 8 == from / 8;
+        }
+        if (ambiguous && (!same_file || same_rank)) pgn += uci[0];
+        if (same_file) pgn += uci[1];
     }
     if (capture) pgn += 'x';
     pgn.append(uci, 2, 2);
@@ -206,11 +227,14 @@ inline std::optional<BoardMove> prepare_board_move(
     // This also rejects unrelated changes and leaves the confirmed position untouched.
     const auto after = apply_move(&before, uci.c_str());
     if (!matches_board(after, observed)) return std::nullopt;
-    BoardMove move{after, uci, move_pgn(before, uci, from, to, rook, captured)};
-    if (validate_rules || !expected_uci.empty()) {
-        reason = is_move_invalid(&before, from, to);
+    const bool check_rules = validate_rules || !expected_uci.empty();
+    if (check_rules) {
+        reason = is_move_invalid(&before, uci.c_str());
         if (reason != VALID) return std::nullopt;
+    }
 
+    BoardMove move{after, uci, move_pgn(before, uci, from, to, rook, captured, check_rules)};
+    if (check_rules) {
         if (is_king_in_check(&move.position, move.position.next_color_to_play)) {
             if (is_check_mate(&move.position)) {
                 move.pgn += '#';
@@ -224,16 +248,6 @@ inline std::optional<BoardMove> prepare_board_move(
         }
     }
     return move;
-}
-
-// Validate the wire format of a move independently of the position on the board.
-inline bool is_uci_move(std::string_view move) {
-    if (move.size() != 4 && move.size() != 5) return false;
-    const auto square = [](char file, char rank) {
-        return file >= 'a' && file <= 'h' && rank >= '1' && rank <= '8';
-    };
-    return square(move[0], move[1]) && square(move[2], move[3]) &&
-           (move.size() == 4 || std::string_view("qrbn").find(move[4]) != std::string_view::npos);
 }
 
 inline bool parse_move_history(std::string_view text, std::vector<std::string> &moves) {

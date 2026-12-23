@@ -2,7 +2,7 @@ import json
 import sys
 import threading
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -18,6 +18,7 @@ import lichess_helpers as helpers
 
 
 class HelperTests(unittest.TestCase):
+    # Use the same input shapes as berserk and keep HTTP calls behind a fake client.
     def test_game_full_and_game_state_use_the_same_nested_clocks_and_moves(self):
         state = {
             "type": "gameState", "status": "started", "moves": "e2e4 e7e5",
@@ -82,6 +83,35 @@ class HelperTests(unittest.TestCase):
         challenge["direction"] = "in"
         event = helpers.reduce_response_event({"type": "challenge", "challenge": challenge})
         self.assertEqual(event["gameId"], "challeng")
+
+    def test_arena_reports_missing_categories_and_failed_joins(self):
+        client = Mock()
+        request = {
+            "tournamentStatus": "created", "tournamentName": "Test Arena",
+            "limit": 300, "increment": 3,
+        }
+        client.tournaments.get.return_value = {}
+        missing = json.loads(helpers.joinTournamentByName(request, client, Mock()))
+        self.assertEqual((missing["type"], missing["status"], missing["id"]),
+                         ("tournamentJoinedByName", "failed", ""))
+        client.tournaments.join_arena.assert_not_called()
+
+        client.tournaments.get.return_value = {"created": [{
+            "id": "arena001", "fullName": "Test Arena", "createdBy": "lichess",
+            "system": "arena", "clock": {"limit": 300, "increment": 3},
+            "startsAt": datetime.now(timezone.utc),
+        }]}
+        client.tournaments.join_arena.side_effect = TimeoutError
+        failed = json.loads(helpers.joinTournamentByName(request, client, Mock()))
+        self.assertEqual(failed["status"], "failed")
+        rejoin = json.loads(helpers.joinTournamentById({"id": "arena001"}, client, Mock()))
+        self.assertEqual((rejoin["type"], rejoin["status"], rejoin["id"]),
+                         ("tournamentJoinedById", "failed", "arena001"))
+
+        client.tournaments.join_arena.side_effect = None
+        joined = json.loads(helpers.joinTournamentByName(request, client, Mock()))
+        self.assertEqual((joined["status"], joined["id"]), ("success", "arena001"))
+        client.tournaments.join_arena.assert_called_with(tournament_id="arena001", should_pair_immediately=True)
 
 
 class WorkerTests(unittest.TestCase):
@@ -197,6 +227,31 @@ class WorkerTests(unittest.TestCase):
         self.send_move("d2d4", "game0001")
         self.assertTrue(self.delivered.wait(3))
         self.assertEqual(self.responses[-1]["status"], "unknown")
+
+    def test_in_flight_error_is_ignored_after_game_change(self):
+        in_flight = threading.Event()
+        unblock = threading.Event()
+        self.addCleanup(unblock.set)
+
+        def make_move(*, game_id, move):
+            if game_id == "game0001":
+                in_flight.set()
+                unblock.wait(3)
+                raise TimeoutError
+
+        self.client.board.make_move.side_effect = make_move
+        self.send_move("e2e4", "game0001")
+        self.assertTrue(in_flight.wait(3))
+        self.worker.update_game_id("game0002")
+        self.send_move("d2d4", "game0002")
+
+        # A later command on the same worker marks the end of both move attempts.
+        completed = threading.Event()
+        self.client.tournaments.withdraw_arena.side_effect = lambda _: completed.set()
+        self.worker.perform_api_call('{"type":"withdrawTournament","id":"arena001"}')
+        unblock.set()
+        self.assertTrue(completed.wait(3))
+        self.assertEqual([(msg["id"], msg["status"]) for msg in self.responses], [("game0002", "success")])
 
 
 class AdapterStartupTests(unittest.TestCase):

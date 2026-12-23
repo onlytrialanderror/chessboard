@@ -33,7 +33,7 @@ ESPHome Device Builder in Home Assistant configures, builds, and flashes the fir
 
 ### Boot and starting position
 
-The firmware targets `esp32dev` with ESP-IDF. `reset_current_game_values` resets the position model, PGN, game state, online synchronization, and clocks. Other startup actions initialize the displays and account selection. `update_lichess_token` waits until both ESPHome selects have published their initial values because their callbacks can run separately. On MQTT connection, the firmware republishes account information and requests the game state.
+The firmware targets `esp32dev` with ESP-IDF. `reset_current_game_values` resets the position model, PGN, game state, online synchronization, and clocks. Other startup actions initialize the displays and account selection. `update_lichess_token` waits until both ESPHome selects have published their initial values because their callbacks can run separately. On MQTT connection, the firmware republishes account information and requests the game state. Wi-Fi and MQTT reconnect in the background without rebooting a running local game.
 
 When idle, `initial_position_state_update` checks the starting position against the sensed occupancy. Both starting ranks for each side must be occupied, and all squares between them must be empty. Players place the correct pieces on their starting squares. When the firmware detects a complete starting position again in local mode, `reset_at_initial_position` checks it after two seconds and resets the board for a new game if it is still idle. [Startup and reset logic](../chessboard.yaml)
 
@@ -55,7 +55,7 @@ When idle, `initial_position_state_update` checks the starting position against 
 1. `update_all_hall_sensors` steps through all 16 multiplexer settings. After each switch, the firmware waits `2 ms` by default and reads the four ADC inputs using `40` samples each.
 2. `hall_sensor_order` maps the hardware read order to the 64 squares in the chess model. `voltage_field_offset` corrects the baseline for each square, and `voltage_field_drift` accounts for the current shared drift.
 3. `update_raw_position_current` compares the magnitude of the corrected voltage with the threshold for each square. The threshold and the sign yield `raw_position_current` values of `+1` for White, `-1` for Black, and `0` for empty. The firmware updates its drift estimate from the squares it identifies as empty in that scan.
-4. The board scans every `500 ms` by default when idle. During play, `main_loop` starts every `300 ms` by default. When a move is already pending for local processing, the sensor scripts use the last complete scan. Diagnostics track scan and processing times, among other values, along with voltage bounds for occupied and empty squares.
+4. The board scans every `500 ms` by default when idle. During play, `main_loop` starts every `300 ms` by default. A clock press is confirmed against a fresh complete scan. If the measured occupancy has changed, the preview is re-evaluated and any old confirmation is discarded. Diagnostics track scan and processing times, among other values, along with voltage bounds for occupied and empty squares.
 
 Model indices run row by row from `a8` at index `0` to `h1` at index `63`. Hall readings provide occupancy and color. The model gets the initial piece types from the starting position and tracks them through subsequent moves. [Sensor configuration and sampling scripts](../chessboard.yaml)
 
@@ -69,7 +69,7 @@ Model indices run row by row from `a8` at index `0` to `h1` at index `63`. Hall 
 | `fen_position_history` | Keys for confirmed local positions used to detect repetitions. |
 | `lichess_server_moves` and `lichess_played_moves` | The complete server-confirmed move list and the online moves already confirmed on the physical board. |
 
-The firmware and validator share `TableState`. `apply_move` moves the pieces and updates the side to move and the other position fields in one operation. FEN output serializes the confirmed position directly. In local play, the web board and the latest PGN move display can show a preview before confirmation. The PGN move history grows when a move is committed. [Position model](../chess_validator.h) · [Firmware helpers](../chessboard_logic.h)
+The firmware and validator share `TableState`. `apply_move` moves the pieces and updates the side to move and the other position fields in one operation. FEN output serializes the confirmed position directly. In local play, the web board and the latest PGN move display can show a preview before confirmation. The PGN move history grows when a move is committed. With rule checking enabled, the firmware uses standard algebraic notation (SAN) and disambiguates pieces by their other legal moves. [Position model](../chess_validator.h) · [Firmware helpers](../chessboard_logic.h)
 
 ### Move recognition and rule checks
 
@@ -99,8 +99,8 @@ Black is to move, and all four castling rights still apply. The pawn crossed `e3
 
 1. Once the board sensors match the starting position, either clock button starts a local game. White moves first.
 2. `main_loop` compares the last complete scan with the confirmed position and any preview. Restoring the confirmed occupancy clears the preview. For a new occupancy pattern, `move_validator` creates a preview if it recognizes a valid move.
-3. If a preview is available, the moving side's clock button sets `move_to_store_flag`. `store_move` first deducts that side's elapsed thinking time. If the clock reaches zero, the firmware ends the game before committing the move.
-4. When a move is committed, the resulting position replaces the confirmed position. The move text, FEN, board display, and repetition history update. If the game continues, the side that just moved receives the configured increment. The next clock update deducts time from the new side to move.
+3. If a preview is available, the moving side's clock button sets `move_to_store_flag` and records the press time. After a fresh scan confirms the preview, `store_move` deducts that side's thinking time up to the press. If its clock was already at zero, the firmware ends the game.
+4. When a move is committed, the resulting position replaces the confirmed position. The move text, FEN, board display, and repetition history update. If the game continues, the side that just moved receives the configured increment. The next clock update deducts time from the new side to move starting at the same press.
 5. During a local game, `Set` opens the menu, deducts elapsed time, and clears the preview when pausing. `Back` resumes the game and restarts time accounting.
 
 The clocks store milliseconds. `settle_clock` deducts the time elapsed since the previous update and keeps the remaining time at or above zero. A separate one-second interval refreshes the displays. The displayed time rounds a partial second up. [Clock helpers](../chessboard_logic.h) · [Game scripts](../chessboard.yaml)
@@ -109,7 +109,7 @@ The clocks store milliseconds. `settle_clock` deducts the time elapsed since the
 
 `inform_game_over` stops the game, updates the result display and LEDs, clears the preview, and updates the PGN output. The move validator recognizes checkmate, stalemate, certain insufficient-material positions, and the 75-move rule after 150 halfmoves without a pawn move or capture. The local repetition history allows a draw claim on the third occurrence of the current position and declares an automatic draw on the fifth. Pawn moves and captures start a new segment of the history.
 
-`create_full_pgn` adds headers with the time control, timestamps, and result. The firmware exposes the PGN history in segments through text sensors and can send the full PGN through Telegram. Automatic delivery at game end applies to local games with at least one confirmed move. The web interface also offers a manual action. [Game end and export](../chessboard.yaml) · [Draw checks](../chess_validator.h)
+`create_full_pgn` adds the required PGN headers and the time control. The date comes from the game start, with separate UTC fields when the device had synchronized its wall clock. The firmware exposes the PGN history in segments through text sensors and can send the full PGN through Telegram. Automatic delivery at game end applies to local games with at least one confirmed move. The web interface also offers a manual action. [Game end and export](../chessboard.yaml) · [Draw checks](../chess_validator.h)
 
 ## Online play with Lichess
 
@@ -177,7 +177,7 @@ At startup, `LichessApiHandler` registers every MQTT handler before starting the
 | `LichessWorkerBoard` | Reads the game stream for an active game ID. The main worker publishes normalized game states. A second worker can maintain a separate stream for the second account. |
 | `LichessWorkerApi` | Queues commands and runs them in order within one worker run. Each entry captures the account sessions, game ID, and the game generation for game-specific commands. After a game or session change, the worker can check whether a queued move still belongs to the current context. |
 
-The board and account streams attempt to reconnect every three seconds after an interruption. A change of game ID or account stops the affected streams. On `offline` or MQTT disconnection, the adapter clears its board state, stops workers, and closes sessions. [Adapter coordination](../ha_lichess_adapter/LichessApiHandler.py) · [Workers and MQTT](../ha_lichess_adapter/lichess_components.py)
+Results and errors from an in-flight call are discarded if its game or account changes before it completes. The board and account streams attempt to reconnect every three seconds after an interruption. A change of game ID or account stops the affected streams. On `offline` or MQTT disconnection, the adapter clears its board state, stops workers, and closes sessions. [Adapter coordination](../ha_lichess_adapter/LichessApiHandler.py) · [Workers and MQTT](../ha_lichess_adapter/lichess_components.py)
 
 ## MQTT interface
 

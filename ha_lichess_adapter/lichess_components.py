@@ -497,27 +497,25 @@ class LichessWorkerApi:
             if not current:
                 self._move_result(request, "failed")
                 continue
+            response = None
             try:
                 response = self._dispatch(request)
+                status = "success"
             except ResponseError as error:
                 self._log(f"Lichess API request returned HTTP {error.status_code}", level="WARNING")
-                if not stop.is_set():
-                    self._move_result(request, "failed" if 400 <= error.status_code < 500 else "unknown")
-                continue
+                status = "failed" if 400 <= error.status_code < 500 else "unknown"
             except Exception as error:
                 self._log(f"Lichess API call failed ({type(error).__name__})", level="WARNING")
                 # A transport error may occur after the server has already applied a move.
-                if not stop.is_set():
-                    self._move_result(request, "unknown")
-                continue
+                status = "unknown"
 
-            # The account or game may have changed while the HTTP call was in flight.
+            # A game or account change can make any in-flight response stale, including errors.
             with self._lock:
                 if stop.is_set() or not self._matches_context(request):
                     continue
                 if response is not None and self._publish is not None:
                     self._publish(response)
-                self._move_result(request, "success")
+                self._move_result(request, status)
 
     # The firmware correlates this API reply by request ID and commits via the board stream.
     def _move_result(self, request, status):

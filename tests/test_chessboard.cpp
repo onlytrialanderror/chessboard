@@ -10,6 +10,7 @@ using chess_validator::get_table_state;
 using chess_validator::is_move_invalid;
 using chess_validator::VALID;
 
+// Build positions and simulated Hall readings independently of the ESPHome hardware layer.
 TableState position_from_fen(const char *fen) {
     TableState position;
     assert(get_table_state(fen, &position));
@@ -63,6 +64,7 @@ void test_board_move_preview() {
     sensors[21] = -1;
     const auto nf6 = preview_move(e4->position, sensors, "g8f6");
     assert(nf6 && chessboard_logic::white_to_move(nf6->position));
+    assert(nf6->pgn == "Nf6");
     assert(nf6->position.move_counter == 2 && nf6->position.half_move_clock == 1);
     assert(nf6->position.en_passant_index == -1);
 }
@@ -106,6 +108,7 @@ void test_special_moves_from_sensors() {
     sensors[27] = 0;
     const auto ep_capture = preview_move(ep, sensors);
     assert(ep_capture && ep_capture->uci == "e5d6");
+    assert(ep_capture->pgn == "exd6");
     assert(std::string(chess_validator::to_fen_string(&ep_capture->position)) ==
            "4k3/8/3P4/8/8/8/8/4K3 b - - 0 2");
 
@@ -146,6 +149,53 @@ void test_unchecked_board_move() {
     assert(unchecked && unchecked->uci == "a1b2" && unchecked->result[0] == '\0');
     assert(std::string(chess_validator::to_fen_string(&unchecked->position)) ==
            "4k3/8/8/8/3K4/8/1R6/7R b - - 4 2");
+}
+
+void test_san_disambiguation() {
+    const auto notation = [](const char *fen, const char *uci) {
+        const auto position = position_from_fen(fen);
+        const int from = chess_validator::get_index_from_notation(uci);
+        const int to = chess_validator::get_index_from_notation(uci + 2);
+        auto sensors = sensed_board(position);
+        sensors[to] = sensors[from];
+        sensors[from] = 0;
+        const auto move = preview_move(position, sensors);
+        assert(move);
+        return move->pgn;
+    };
+    assert(notation("4k3/8/8/8/8/8/4K3/R6R w - - 0 1", "a1d1") == "Rad1");
+    assert(notation("4k3/8/8/8/8/R7/4K3/R7 w - - 0 1", "a1a2") == "R1a2");
+    assert(notation("4k3/8/8/1N6/8/1N3N2/8/4K3 w - - 0 1", "b3d4") == "Nb3d4");
+    // The e3 knight is pinned by the e8 rook, so the other knight needs no qualifier.
+    assert(notation("k3r3/8/8/8/8/2N1N3/8/4K3 w - - 0 1", "c3d5") == "Nd5");
+}
+
+void test_fen_fields_and_move_notation() {
+    auto position = chessboard_logic::starting_position();
+    const std::string start = chess_validator::to_fen_string(&position);
+    // This placement has 64 squares in total but distributes them across the wrong ranks.
+    assert(!get_table_state("4k2/8/8/8/8/8/8/4K31 w - - 0 1", &position));
+    assert(!get_table_state("4k3/8/8/8/8/8/8/4K3 w K-K - 0 1", &position));
+    assert(!get_table_state("4k3/8/8/8/8/8/8/4K3 w - 0 1", &position));
+    assert(chess_validator::to_fen_string(&position) == start);
+
+    // Reusing a position drops castling rights omitted by the next FEN.
+    assert(get_table_state("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1", &position));
+    assert(!position.white_king_castling && !position.white_queen_castling);
+    assert(is_move_invalid(&position, "e2e4") == VALID);
+    assert(is_move_invalid(&position, "e2e4q") == chess_validator::INVALID_UNIT_MOVE);
+    assert(is_move_invalid(&position, "e2e") == chess_validator::INVALID_UNIT_MOVE);
+    assert(chess_validator::apply_move(start.c_str(), "e2e5") == nullptr);
+    assert(chess_validator::apply_move(start.c_str(), "e2e4") != nullptr);
+
+    auto castling = position_from_fen("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1");
+    chess_validator::fill_valid_moves(&castling);
+    int castle_count = 0;
+    for (auto *move = castling.first; move != nullptr; move = move->next) {
+        if (move->source_index == 60 && (move->target_index == 58 || move->target_index == 62))
+            ++castle_count;
+    }
+    assert(castle_count == 2);
 }
 
 void test_fen_and_results() {
@@ -220,6 +270,8 @@ int main() {
     test_board_move_preview();
     test_special_moves_from_sensors();
     test_unchecked_board_move();
+    test_san_disambiguation();
+    test_fen_fields_and_move_notation();
     test_fen_and_results();
     test_repetition();
     test_clock_and_online_history();

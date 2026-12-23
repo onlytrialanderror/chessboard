@@ -1,9 +1,12 @@
 #ifndef CHESS_VALIDATOR_H
 #define CHESS_VALIDATOR_H
 
+#include <array>
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
+#include <string_view>
 
 /*
     Implemented by rilpires
@@ -135,191 +138,102 @@ struct TableState {
 
 char buff[512];
 
-bool            get_table_state( const char* fen_string , TableState* ptr_table_state ){
-    unsigned int string_iterator    = 0; 
-    unsigned int map_iterator   = 0;
-    unsigned int string_size    = 0;
-
-    while( fen_string[string_size++] != '\0' ){};
-    
-    TableState& table_state = *ptr_table_state;
-    table_state.clear_available_moves();
-
-    for( int i = 0 ; i< 64 ; i++ ) table_state.map[i] = SQUARE::NONE;
-
-    // First field: map description
-    while(  string_iterator < string_size && fen_string[string_iterator] != ' ' ){
-        char next_c = fen_string[string_iterator];
-        
-        if( map_iterator >= 64 ){
-            return false;
-        }
-        
-        switch (next_c)
-        {
-            case 'p':
-                table_state.map[map_iterator] |= TYPE_PAWN;
-                table_state.map[map_iterator] |= COLOR_BLACK;
-                map_iterator++;
-                break;
-            case 'n':
-                table_state.map[map_iterator] |= TYPE_KNIGHT;
-                table_state.map[map_iterator] |= COLOR_BLACK;
-                map_iterator++;
-                break;
-            case 'b':
-                table_state.map[map_iterator] |= TYPE_BISHOP;
-                table_state.map[map_iterator] |= COLOR_BLACK;
-                map_iterator++;
-                break;
-            case 'r':
-                table_state.map[map_iterator] |= TYPE_ROOK;
-                table_state.map[map_iterator] |= COLOR_BLACK;
-                map_iterator++;
-                break;
-            case 'q':
-                table_state.map[map_iterator] |= TYPE_QUEEN;
-                table_state.map[map_iterator] |= COLOR_BLACK;
-                map_iterator++;
-                break;
-            case 'k':
-                table_state.map[map_iterator] |= TYPE_KING;
-                table_state.map[map_iterator] |= COLOR_BLACK;
-                map_iterator++;
-                break;
-            
-
-            case 'P':
-                table_state.map[map_iterator] |= TYPE_PAWN;
-                table_state.map[map_iterator] |= COLOR_WHITE;
-                map_iterator++;
-                break;
-            case 'N':
-                table_state.map[map_iterator] |= TYPE_KNIGHT;
-                table_state.map[map_iterator] |= COLOR_WHITE;
-                map_iterator++;
-                break;
-            case 'B':
-                table_state.map[map_iterator] |= TYPE_BISHOP;
-                table_state.map[map_iterator] |= COLOR_WHITE;
-                map_iterator++;
-                break;
-            case 'R':
-                table_state.map[map_iterator] |= TYPE_ROOK;
-                table_state.map[map_iterator] |= COLOR_WHITE;
-                map_iterator++;
-                break;
-            case 'Q':
-                table_state.map[map_iterator] |= TYPE_QUEEN;
-                table_state.map[map_iterator] |= COLOR_WHITE;
-                map_iterator++;
-                break;
-            case 'K':
-                table_state.map[map_iterator] |= TYPE_KING;
-                table_state.map[map_iterator] |= COLOR_WHITE;
-                map_iterator++;
-                break;
-            case '/':
-                break;
-            
-            case '1': map_iterator += 1; break;
-            case '2': map_iterator += 2; break;
-            case '3': map_iterator += 3; break;
-            case '4': map_iterator += 4; break;
-            case '5': map_iterator += 5; break;
-            case '6': map_iterator += 6; break;
-            case '7': map_iterator += 7; break;
-            case '8': map_iterator += 8; break;
-            
-            default: return false;
-        }
-        
-        string_iterator++;
-        if( map_iterator == 64 ) break;
-    }
-    if(  map_iterator != 64 )return false;
-
-    while( fen_string[string_iterator] == ' ' )string_iterator++;
-
-    // Second field: Active color
-    switch (fen_string[string_iterator++])
-    {
-        case 'b':
-        case 'B':
-            table_state.next_color_to_play = COLOR_BLACK;
-            break;
-        case 'w':
-        case 'W':
-            table_state.next_color_to_play = COLOR_WHITE;
-            break;
-        default:
-            return false;
-    }
-
-
-    while( fen_string[string_iterator] == ' ' )string_iterator++;
-
-    // Third field: Castling
-    for( int i = 0 ; i < 5 ; i++ ){
-        if( i==5 ) return false; 
-        switch (fen_string[string_iterator++]){
-            case 'K':   table_state.white_king_castling  = true ; break;
-            case 'Q':   table_state.white_queen_castling = true ; break;
-            case 'k':   table_state.black_king_castling  = true ; break;
-            case 'q':   table_state.black_queen_castling = true ; break;
-            case '-':   i = 6 ; break;
-            case ' ':   i = 6 ; break;
-            default: return false;
-        }
-    }
-
-    while( fen_string[string_iterator] == ' ' )string_iterator++;
-
-    // Fourth field: EN passant field
-    int en_passant_square = -1;
-    if( fen_string[string_iterator] == '-' ){
-        string_iterator++;
-    } else {
-        int en_passant_file;
-        switch (fen_string[string_iterator++]){
-            case 'h': en_passant_file = 7; break;
-            case 'g': en_passant_file = 6; break;
-            case 'f': en_passant_file = 5; break;
-            case 'e': en_passant_file = 4; break;
-            case 'd': en_passant_file = 3; break;
-            case 'c': en_passant_file = 2; break;
-            case 'b': en_passant_file = 1; break;
-            case 'a': en_passant_file = 0; break;
-            default: return false;
-        }
-        int en_passant_rank;
-        switch (fen_string[string_iterator++]){
-            case '3': en_passant_rank = 40; break;
-            case '6': en_passant_rank = 16; break;
-            default: return false;
-        }
-        en_passant_square = en_passant_file + en_passant_rank;
-    }
-    table_state.en_passant_index = en_passant_square;
-    
-    // Parse the two complete decimal fields and reject trailing non-space characters.
-    const char* end = fen_string + string_size - 1;
-    const char* clock = fen_string + string_iterator;
-    if (clock == end || *clock != ' ') return false;
-    while (clock < end && *clock == ' ') ++clock;
-    const auto halfmove = std::from_chars(clock, end, table_state.half_move_clock);
-    if (halfmove.ec != std::errc{} || table_state.half_move_clock < 0 ||
-        halfmove.ptr == end || *halfmove.ptr != ' ') return false;
-
-    const char* fullmove = halfmove.ptr;
-    while (fullmove < end && *fullmove == ' ') ++fullmove;
-    const auto count = std::from_chars(fullmove, end, table_state.move_counter);
-    if (count.ec != std::errc{} || table_state.move_counter < 1) return false;
-    const char* tail = count.ptr;
-    while (tail < end && *tail == ' ') ++tail;
-    return tail == end;
-
+// Coordinates use a8 as index 0 and advance by one file or eight squares per rank.
+int get_index_from_notation(const char *square) {
+    if (!square || square[0] < 'a' || square[0] > 'h' || square[1] < '1' || square[1] > '8')
+        return -1;
+    return (square[0] - 'a') + (('8' - square[1]) * 8);
 }
+
+bool is_uci_move(std::string_view move) {
+    if (move.size() != 4 && move.size() != 5) return false;
+    return get_index_from_notation(move.data()) >= 0 &&
+           get_index_from_notation(move.data() + 2) >= 0 &&
+           (move.size() == 4 || std::string_view("qrbn").find(move[4]) != std::string_view::npos);
+}
+
+bool get_table_state(const char *fen_string, TableState *position) {
+    if (!fen_string || !position) return false;
+    std::string_view fen(fen_string);
+    std::array<std::string_view, 6> fields;
+    // Slice complete fields first so malformed notation cannot spill into a neighboring field.
+    for (auto &field : fields) {
+        const auto first = fen.find_first_not_of(' ');
+        if (first == fen.npos) return false;
+        fen.remove_prefix(first);
+        const auto end = fen.find(' ');
+        field = fen.substr(0, end);
+        fen.remove_prefix(field.size());
+    }
+    if (fen.find_first_not_of(' ') != fen.npos) return false;
+
+    TableState parsed;
+    int rank = 0;
+    int file = 0;
+    for (char symbol : fields[0]) {
+        if (symbol == '/') {
+            if (file != 8 || rank == 7) return false;
+            ++rank;
+            file = 0;
+        } else if (symbol >= '1' && symbol <= '8') {
+            file += symbol - '0';
+            if (file > 8) return false;
+        } else {
+            if (file == 8) return false;
+            const bool black = symbol >= 'a' && symbol <= 'z';
+            switch (black ? symbol - 'a' + 'A' : symbol) {
+                case 'P': parsed.map[rank * 8 + file] = TYPE_PAWN; break;
+                case 'N': parsed.map[rank * 8 + file] = TYPE_KNIGHT; break;
+                case 'B': parsed.map[rank * 8 + file] = TYPE_BISHOP; break;
+                case 'R': parsed.map[rank * 8 + file] = TYPE_ROOK; break;
+                case 'Q': parsed.map[rank * 8 + file] = TYPE_QUEEN; break;
+                case 'K': parsed.map[rank * 8 + file] = TYPE_KING; break;
+                default: return false;
+            }
+            parsed.map[rank * 8 + file] |= black ? COLOR_BLACK : COLOR_WHITE;
+            ++file;
+        }
+    }
+    if (rank != 7 || file != 8) return false;
+
+    if (fields[1] == "w" || fields[1] == "W") parsed.next_color_to_play = COLOR_WHITE;
+    else if (fields[1] == "b" || fields[1] == "B") parsed.next_color_to_play = COLOR_BLACK;
+    else return false;
+
+    if (fields[2] != "-") {
+        for (char symbol : fields[2]) {
+            bool *right = nullptr;
+            switch (symbol) {
+                case 'K': right = &parsed.white_king_castling; break;
+                case 'Q': right = &parsed.white_queen_castling; break;
+                case 'k': right = &parsed.black_king_castling; break;
+                case 'q': right = &parsed.black_queen_castling; break;
+                default: return false;
+            }
+            if (*right) return false;
+            *right = true;
+        }
+    }
+
+    if (fields[3] != "-") {
+        if (fields[3].size() != 2 || (fields[3][1] != '3' && fields[3][1] != '6')) return false;
+        parsed.en_passant_index = get_index_from_notation(fields[3].data());
+        if (parsed.en_passant_index < 0) return false;
+    }
+
+    const auto parse_counter = [](std::string_view field, int &value, int minimum) {
+        const char *end = field.data() + field.size();
+        const auto result = std::from_chars(field.data(), end, value);
+        return result.ec == std::errc{} && result.ptr == end && value >= minimum;
+    };
+    if (!parse_counter(fields[4], parsed.half_move_clock, 0) ||
+        !parse_counter(fields[5], parsed.move_counter, 1)) return false;
+
+    // Commit parsed fields together and discard any derived move list on the old position.
+    *position = parsed;
+    return true;
+}
+
 void            push_available_move( TableState* ptr_table_state , unsigned char source_index , unsigned char target_index ){
     TableState::AvailableMoveIterator* n = new TableState::AvailableMoveIterator();
     n->source_index = source_index;
@@ -332,30 +246,6 @@ void            push_available_move( TableState* ptr_table_state , unsigned char
         ptr_table_state->last = n;
     }
 };
-int             get_index_from_notation( const char* str ){
-    int ret = 0;
-    switch( str[0] ){
-        case 'a': ret += 0; break;
-        case 'b': ret += 1; break;
-        case 'c': ret += 2; break;
-        case 'd': ret += 3; break;
-        case 'e': ret += 4; break;
-        case 'f': ret += 5; break;
-        case 'g': ret += 6; break;
-        case 'h': ret += 7; break;
-    }
-    switch( str[1] ){
-        case '1': ret += 56;break;
-        case '2': ret += 48;break;
-        case '3': ret += 40;break;
-        case '4': ret += 32;break;
-        case '5': ret += 24;break;
-        case '6': ret += 16;break;
-        case '7': ret += 8; break;
-        case '8': ret += 0; break;
-    }
-    return ret;
-}
 void            get_notation_from_index( int index , char* str ){
     int x = index % 8;
     int y = index / 8;
@@ -529,14 +419,14 @@ TableState      apply_move( const TableState* ptr_table_state , int source_index
     if( old_state.map[target_index] || source_square&TYPE_PAWN ){ 
         ret.half_move_clock = 0; 
     } 
-    else {
-        ret.half_move_clock ++;
+    else if (ret.half_move_clock < std::numeric_limits<int>::max()) {
+        ++ret.half_move_clock;
     }
     
     // Toggling color turn
     if( old_state.next_color_to_play == COLOR_BLACK ){
         ret.next_color_to_play = COLOR_WHITE;
-        ret.move_counter++;
+        if (ret.move_counter < std::numeric_limits<int>::max()) ++ret.move_counter;
     } 
     else {
         ret.next_color_to_play = COLOR_BLACK;
@@ -578,9 +468,11 @@ TableState      apply_move( const TableState* ptr_table_state , int source_index
     return ret;
 }
 TableState      apply_move( const TableState* ptr_table_state , const char* move ){
-    // Assumes that move is valid. Unexpected behavior if not!
-    int source_index = get_index_from_notation( move );
-    int target_index = get_index_from_notation( &(move[2]) );
+    // Check notation here. Firmware can still use this to project a move with rules disabled.
+    if (!move || !is_uci_move(move)) return *ptr_table_state;
+    const int source_index = get_index_from_notation(move);
+    const int target_index = get_index_from_notation(move + 2);
+    if (!ptr_table_state->map[source_index] || source_index == target_index) return *ptr_table_state;
     int promotion = 0;
     switch( move[4] ){
         case 'q': promotion = TYPE_QUEEN; break;
@@ -591,12 +483,6 @@ TableState      apply_move( const TableState* ptr_table_state , const char* move
     }
     
     return apply_move( ptr_table_state , source_index , target_index , promotion );
-}
-const char*     apply_move( const char* fen_string , const char* move ){
-    TableState ts;
-    if( !get_table_state(fen_string,&ts) ) return nullptr;
-    ts = apply_move( &ts , move );
-    return to_fen_string(&ts);
 }
 int64           fill_available_targets( const TableState* ptr_table_state , int player_color ){
     int64 ret = 0;
@@ -789,17 +675,30 @@ INVALID_REASON  is_move_invalid( const TableState* ptr_table_state , int source_
     
     return VALID;
 }
-INVALID_REASON  is_move_invalid( const TableState* ptr_table_state , const char* move  ){
-    int source_index = 0 ;
-    int target_index = 0 ;
-    source_index = get_index_from_notation(move);
-    target_index = get_index_from_notation(&move[2]);
-    return is_move_invalid(ptr_table_state,source_index,target_index);
+INVALID_REASON is_move_invalid(const TableState *position, const char *move) {
+    if (!move || !is_uci_move(move)) return INVALID_UNIT_MOVE;
+    const int source = get_index_from_notation(move);
+    const int target = get_index_from_notation(move + 2);
+    if (move[4]) {
+        const int piece = position->map[source];
+        const int promotion_rank = piece & COLOR_WHITE ? 0 : 7;
+        if (!(piece & TYPE_PAWN) || target / 8 != promotion_rank) return INVALID_UNIT_MOVE;
+    }
+    return is_move_invalid(position, source, target);
 }
-INVALID_REASON  is_move_invalid( const char* fen_string , const char* move  ){
-    TableState table_state;
-    if( !get_table_state( fen_string , &table_state ) ) return INVALID_FEN_STRING;
-    return is_move_invalid(&table_state, move );
+
+INVALID_REASON is_move_invalid(const char *fen_string, const char *move) {
+    TableState position;
+    if (!get_table_state(fen_string, &position)) return INVALID_FEN_STRING;
+    return is_move_invalid(&position, move);
+}
+
+const char *apply_move(const char *fen_string, const char *move) {
+    TableState before;
+    if (!get_table_state(fen_string, &before) || is_move_invalid(&before, move) != VALID)
+        return nullptr;
+    const auto after = apply_move(&before, move);
+    return to_fen_string(&after);
 }
 
 void            fill_valid_moves( TableState* ptr_table_state ){
@@ -879,6 +778,13 @@ void            fill_valid_moves( TableState* ptr_table_state ){
                         if( is_move_invalid(ptr_table_state,source_index,target_index) == VALID ){
                             push_available_move(ptr_table_state,source_index,target_index);
                         }
+                    }
+                    // Castling is the only king move beyond the neighboring squares.
+                    for (int delta_x : {-2, 2}) {
+                        if (x + delta_x < 0 || x + delta_x >= 8) continue;
+                        const int target = source_index + delta_x;
+                        if (is_move_invalid(ptr_table_state, source_index, target) == VALID)
+                            push_available_move(ptr_table_state, source_index, target);
                     }
                     break;
 

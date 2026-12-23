@@ -10,7 +10,7 @@ esphome:
     - chessboard_logic.h
 
 
-  # Do some initialition work
+  # Reset game state first, then prepare the displays and republish the selected accounts.
   on_boot:
     - priority: 0
       then:
@@ -60,6 +60,8 @@ wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
   fast_connect: True
+  # Reconnect in the background so a Wi-Fi outage cannot reset a local game.
+  reboot_timeout: 0s
 
   ap:
     ssid: "chessboard"
@@ -90,6 +92,8 @@ mqtt:
   verify_ssl: true
   client_id: "chessboard"
   clean_session: false
+  # Treat an unavailable broker as an online-play interruption and keep local play running.
+  reboot_timeout: 0s
   on_connect:
     then:
       - lambda: |-
@@ -379,6 +383,15 @@ globals:
   - id: move_to_store_flag
     type: bool
     initial_value: 'false'
+  # Local clocks change sides at the button press once the next scan verifies the move.
+  - id: clock_button_at
+    type: uint32_t
+    initial_value: '0'
+
+  # Record the start once so later exports can use the original local and UTC dates.
+  - id: game_started_at
+    type: time_t
+    initial_value: '0'
 
   # Flag: is a Lichess game running?
   - id: lichess_game_running
@@ -621,8 +634,6 @@ globals:
     initial_value: '""'
 
 
-# we updating all the time the values of hall sensors
-
 # -----------------------------------------------------------------------------
 # Periodic tasks / scheduler loops
 # -----------------------------------------------------------------------------
@@ -655,8 +666,7 @@ interval:
   - interval: 3000ms
     then:
       - lambda: |-
-          // at restart with position set the token_main is not updated (somehow ?!), 
-          // so we check if it is the case and update tokens if needed
+          // Retry account publication if the initial values arrived before MQTT was ready.
           if (id(lichess_token_main).state == "idle" || id(lichess_token_main).state == "") {
             id(update_lichess_token).execute(true);
           }
@@ -1282,7 +1292,7 @@ binary_sensor:
     on_press:
       then:
         - lambda: |-
-            id(button_white_finished_script).execute();
+            id(clock_button_pressed).execute(true);
     internal: true
   - platform: gpio
     pin:
@@ -1296,7 +1306,7 @@ binary_sensor:
     on_press:
       then:
         - lambda: |-
-            id(button_black_finished_script).execute();
+            id(clock_button_pressed).execute(false);
     internal: true
   - platform: gpio
     pin:
@@ -1371,11 +1381,11 @@ binary_sensor:
                 - display_menu.show:  my_menu
                 - lambda: |-
                     if (id(game_running) && !id(lichess_game_running)) {
+                      id(move_to_store_flag) = false;
                       id(settle_clock).execute();
                       if (!id(game_finished)) {
                         id(game_paused) = true;
                         id(game_running) = false;
-                        id(move_to_store_flag) = false;
                         id(clear_staged_move).execute();
                       }
                     }
@@ -2203,6 +2213,7 @@ script:
           } else {
             const auto &preview = game.preview;
             if (!preview || !chessboard_logic::matches_board(preview->position, observed)) {
+              // The fresh scan invalidates any confirmation for the previous candidate.
               id(move_to_store_flag) = false;
               id(move_validator).execute();
               id(led_update_valid_move).execute();
@@ -2214,46 +2225,30 @@ script:
           // Store in circular buffer
           id(loop_durations_calc)[id(median_array_index)] = millis() - tic;
 
-  # Script: button_black_finished_script — helper routine used by the main state machine / UI
-  - id: button_black_finished_script
-    mode: single
+  # Script: clock_button_pressed — queue confirmation for the side that owns the current turn
+  - id: clock_button_pressed
+    parameters:
+      white: bool
     then:
       - lambda: |-
-          // only during the gave
+          const auto &game = chessboard_logic::game_position();
           if (id(game_running)) {
-            // if our turn, we store the move and let opponent play
-            if (!chessboard_logic::white_to_move(chessboard_logic::game_position().committed) && chessboard_logic::game_position().preview) {
-                id(move_to_store_flag) = true;
+            if (white == chessboard_logic::white_to_move(game.committed) &&
+                game.preview && !id(move_to_store_flag)) {
+              id(clock_button_at) = millis();
+              id(move_to_store_flag) = true;
             }
-          } else if (!id(game_paused) && !id(game_finished) && !id(lichess_game_running) &&
-                     !chessboard_logic::has_played_moves(chessboard_logic::game_position().committed) && chessboard_logic::matches_board(chessboard_logic::starting_position(), id(raw_position_current))) {
-            id(game_running) = true;
-            id(clock_updated_at) = millis();
-            id(led_update_color_to_move).execute();
-            // show timer
-            id(oled_show_page_clock).execute();
+            return;
           }
+          if (id(game_paused) || id(game_finished) || id(lichess_game_running) ||
+              chessboard_logic::has_played_moves(game.committed) ||
+              !chessboard_logic::matches_board(chessboard_logic::starting_position(), id(raw_position_current))) return;
 
-  # Script: button_white_finished_script — helper routine used by the main state machine / UI
-  - id: button_white_finished_script
-    mode: single
-    then:
-      - lambda: |-
-            // only during the gave
-            if (id(game_running)){
-              // if our turn, we store the move and let opponent play
-              if (chessboard_logic::white_to_move(chessboard_logic::game_position().committed) && chessboard_logic::game_position().preview) {
-                id(move_to_store_flag) = true;
-              }
-            } else if (!id(game_paused) && !id(game_finished) && !id(lichess_game_running) &&
-                       !chessboard_logic::has_played_moves(chessboard_logic::game_position().committed) && chessboard_logic::matches_board(chessboard_logic::starting_position(), id(raw_position_current))) {
-                id(game_running) = true;
-                id(clock_updated_at) = millis();
-                // update LEDs
-                id(led_update_color_to_move).execute();
-                // show timer
-                id(oled_show_page_clock).execute();
-            }
+          id(game_running) = true;
+          id(clock_updated_at) = millis();
+          id(record_game_start).execute();
+          id(led_update_color_to_move).execute();
+          id(oled_show_page_clock).execute();
 
   # Script: update_chess_board — helper routine used by the main state machine / UI
   - id: update_chess_board
@@ -2323,7 +2318,10 @@ script:
           if (online && (!id(lichess_snapshot_ready) || id(lichess_server_moves).size() < 2)) return;
           const bool white_clock = online ? id(lichess_server_moves).size() % 2 == 0 : chessboard_logic::white_to_move(chessboard_logic::game_position().committed);
           auto &remaining = white_clock ? id(clock_white_ms) : id(clock_black_ms);
-          chessboard_logic::debit_clock(millis(), id(clock_updated_at), remaining);
+          // While checking a local confirmation, count up to the button press. If the
+          // scan rejects the move, the next update charges the mover for the full interval.
+          const uint32_t now = !online && id(move_to_store_flag) ? id(clock_button_at) : millis();
+          chessboard_logic::debit_clock(now, id(clock_updated_at), remaining);
           if (!online && remaining == 0) {
             id(inform_game_over).execute(white_clock ? "0-1" : "1-0", "Won by time");
           }
@@ -2367,34 +2365,40 @@ script:
             text: !lambda |-
                 return id(full_pgn);
 
-  # Script: create_full_pgn — helper routine used by the main state machine / UI
+  # Script: record_game_start — capture one epoch timestamp for local and UTC PGN tags
+  - id: record_game_start
+    then:
+      - lambda: |-
+          const auto now = id(sntp_time).utcnow();
+          id(game_started_at) = now.is_valid() ? now.timestamp : 0;
+
+  # Script: create_full_pgn — export the committed move history as PGN
   - id: create_full_pgn
     mode: queued
     then:
       - lambda: |-
-          auto time = id(sntp_time).now();
+          const auto started_at = id(game_started_at);
+          auto local = ESPTime::from_epoch_local(started_at);
+          auto utc = ESPTime::from_epoch_utc(started_at);
+          // Keep the date unknown if SNTP had yet to sync at the start of the game.
+          const std::string date = local.is_valid() ? local.strftime("%Y.%m.%d") : "????.??.??";
 
-          auto format_two_digits = [](int val) -> std::string {
-            return (val < 10 ? "0" : "") + std::to_string(val);
-          };
-
-          std::string year   = std::to_string(time.year);
-          std::string month  = format_two_digits(time.month);
-          std::string day    = format_two_digits(time.day_of_month);
-          std::string hour   = format_two_digits(time.hour);
-          std::string minute = format_two_digits(time.minute);
-          std::string second = format_two_digits(time.second);
-
+          // Write the seven required PGN tags first. A local board has no site or round metadata.
+          const std::string result = id(game_finished) ? id(game_result) : "*";
           std::string header = "[Event \"Chessboard Game\"]\n";
-          header += "[Date \"" + year + "." + month + "." + day + "\"]\n";
+          header += "[Site \"?\"]\n";
+          header += "[Date \"" + date + "\"]\n";
+          header += "[Round \"?\"]\n";
           header += "[White \"Chessboard-Player A\"]\n";
           header += "[Black \"Chessboard-Player B\"]\n";
-          header += "[UTCDate \"" + year + "." + month + "." + day + "\"]\n";
-          header += "[UTCTime \"" + hour + ":" + minute + ":" + second + "\"]\n";
+          header += "[Result \"" + result + "\"]\n";
+          if (utc.is_valid()) {
+            header += "[UTCDate \"" + utc.strftime("%Y.%m.%d") + "\"]\n";
+            header += "[UTCTime \"" + utc.strftime("%H:%M:%S") + "\"]\n";
+          }
           header += "[Variant \"Standard\"]\n";
           header += "[TimeControl \"" + std::to_string(id(time_control_duration)) +
                     "+" + std::to_string(id(time_control_increment)) + "\"]";
-          header += std::string("\n[Result \"") + (id(game_finished) ? id(game_result) : "*") + "\"]";
           std::string full_message = header + "\n\n" + id(pgn_history);
           if (!id(game_finished)) full_message += " *";
           id(full_pgn) = full_message;
@@ -2504,6 +2508,7 @@ script:
           id(led_all_turn_off).execute();
           id(reset_board_position).execute();
           id(reset_pgn_values).execute();
+          id(game_started_at) = 0;
           id(game_running) = false;
           id(game_paused) = false;
           id(game_finished) = false;
@@ -2710,12 +2715,15 @@ script:
     then:
       - lambda: |-
           if (!id(move_to_store_flag)) return;
-          id(move_to_store_flag) = false;
           auto &preview = chessboard_logic::game_position().preview;
-          if (!preview || !id(game_running) || id(game_finished)) return;
+          if (!preview || !id(game_running) || id(game_finished)) {
+            id(move_to_store_flag) = false;
+            return;
+          }
 
           const bool online = id(lichess_game_running);
           if (online) {
+            id(move_to_store_flag) = false;
             if (!id(lichess_snapshot_ready) || !id(lichess_pending_move).empty()) return;
             const size_t played = id(lichess_played_moves).size();
             // At the end of the server list, submit the preview and wait for confirmation.
@@ -2728,6 +2736,7 @@ script:
                 id(lichess_server_moves)[played] != preview->uci) return;
           } else {
             id(settle_clock).execute();
+            id(move_to_store_flag) = false;
             if (id(game_finished)) return;
           }
 
@@ -2765,9 +2774,9 @@ script:
               id(inform_game_over).execute(result, "");
               return;
             }
+            // The new side's time runs from the same press that stopped the old side's clock.
             auto &clock = white_moved ? id(clock_white_ms) : id(clock_black_ms);
             clock += id(time_control_increment) * 1000U;
-            id(clock_updated_at) = millis();
           }
           id(timer_white).update();
           id(timer_black).update();
@@ -2864,126 +2873,75 @@ script:
             }
           }
 
-  # Script: update_raw_position_current — helper routine used by the main state machine / UI
+  # Script: update_raw_position_current — convert corrected voltages to -1, 0, or 1
   - id: update_raw_position_current
     mode: queued
     then:
       - lambda: |-
-          if (!id(move_to_store_flag)) {
-            // We want to calculate mean voltage drift from the values without pieces
-            const float n_empty_fields_init = 0.0;
-            float n_empty_fields = n_empty_fields_init;
-            float sum_voltage_drift = 0.0;
+          int empty_fields = 0;
+          float sum_voltage_drift = 0.0f;
+          float max_voltage_non_occupied = 0.0f;
+          float min_voltage_occupied = 3.0f;
+          int max_deviation_field_idx = -1;
 
-            float max_voltage_non_occupied = 0.0;
-            float min_voltage_occupied = 3.0;
-            int max_deviation_field_idx = -1;
-
-            // Read all 64 hall sensor values
-            for (int value = 0; value < 64; value++) {
-
-              // extract values from arrays
-              float curr_field = id(voltage_field_current)[value];
-
-              // Simplified sign and position detection
-              int sign = (curr_field > 0) ? 1 : (curr_field < 0) ? -1 : 0;
-              int field_occupied =  (fabsf(curr_field) > id(voltage_field_detection_threshold)[value]) ? 1 : 0;
-
-              if (field_occupied == 0) {
-                // we have to substract the drift, to get uncorrected value
-                sum_voltage_drift += curr_field + id(voltage_field_drift);
-                n_empty_fields += 1.00;
-                if (id(debug_mode) && (fabsf(curr_field) > fabsf(max_voltage_non_occupied))) {
-                   max_voltage_non_occupied = curr_field;
-                   max_deviation_field_idx = value;
-                }
-              } else {
-                  if (id(debug_mode) && (fabsf(curr_field) < min_voltage_occupied)) {
-                    min_voltage_occupied = fabsf(curr_field);
-                  }
+          for (int square = 0; square < 64; ++square) {
+            const float voltage = id(voltage_field_current)[square];
+            const float magnitude = fabsf(voltage);
+            if (magnitude > id(voltage_field_detection_threshold)[square]) {
+              id(raw_position_current)[square] = voltage > 0.0f ? 1 : (voltage < 0.0f ? -1 : 0);
+              if (id(debug_mode) && magnitude < min_voltage_occupied) min_voltage_occupied = magnitude;
+            } else {
+              id(raw_position_current)[square] = 0;
+              // Undo the previous common correction before estimating a new empty-square baseline.
+              sum_voltage_drift += voltage + id(voltage_field_drift);
+              ++empty_fields;
+              if (id(debug_mode) && magnitude > fabsf(max_voltage_non_occupied)) {
+                max_voltage_non_occupied = voltage;
+                max_deviation_field_idx = square;
               }
-              // set position -1, 0 or 1
-              id(raw_position_current)[value] = field_occupied * sign;
-            }
-
-            if (id(debug_mode)){
-              id(loop_min_voltage_occupied)[id(median_array_index)] = min_voltage_occupied;
-              id(loop_max_voltage_non_occupied)[id(median_array_index)] = max_voltage_non_occupied;
-              id(loop_max_deviation_field_idx)[id(median_array_index)] = max_deviation_field_idx;
-            }
-
-            // calc mean deviation
-            if ((n_empty_fields > n_empty_fields_init)) {
-              id(voltage_field_drift) = sum_voltage_drift / n_empty_fields;
             }
           }
 
-  # Script: update_all_hall_sensors — helper routine used by the main state machine / UI
+          if (id(debug_mode)) {
+            id(loop_min_voltage_occupied)[id(median_array_index)] = min_voltage_occupied;
+            id(loop_max_voltage_non_occupied)[id(median_array_index)] = max_voltage_non_occupied;
+            id(loop_max_deviation_field_idx)[id(median_array_index)] = max_deviation_field_idx;
+          }
+          if (empty_fields > 0) id(voltage_field_drift) = sum_voltage_drift / empty_fields;
+
+  # Script: update_all_hall_sensors — take a complete scan even when a clock button was pressed
   - id: update_all_hall_sensors
     mode: queued
     then:
       - lambda: |-
-          if (!id(move_to_store_flag)) {
-            // Define a array of size 64 to hold the ADC values
-            std::array<float, 64> adc_values;
+          std::array<float, 64> adc_values;
+          for (int channel = 0; channel < 16; ++channel) {
+            // The four analog multiplexers share the same channel address lines.
+            if (channel & 0b0001) id(output_s1).turn_on();
+            else id(output_s1).turn_off();
+            if (channel & 0b0010) id(output_s2).turn_on();
+            else id(output_s2).turn_off();
+            if (channel & 0b0100) id(output_s3).turn_on();
+            else id(output_s3).turn_off();
+            if (channel & 0b1000) id(output_s4).turn_on();
+            else id(output_s4).turn_off();
 
-            // Read all 16 ADC-Channels and store them in the array
-            for (int value = 0; value < 16; value++) {
+            // Let the selected channel settle before taking the four ADC readings.
+            delay($delay_before_adc_reading);
+            id(current_hall_sensor_1).update();
+            id(current_hall_sensor_2).update();
+            id(current_hall_sensor_3).update();
+            id(current_hall_sensor_4).update();
+            adc_values[channel * 4]     = id(current_hall_sensor_1).state;
+            adc_values[channel * 4 + 1] = id(current_hall_sensor_2).state;
+            adc_values[channel * 4 + 2] = id(current_hall_sensor_3).state;
+            adc_values[channel * 4 + 3] = id(current_hall_sensor_4).state;
+          }
 
-              if (value & 0b0001) {
-                id(output_s1).turn_on();
-              } else {
-                id(output_s1).turn_off();
-              }
-
-              if (value & 0b0010) {
-                id(output_s2).turn_on();
-              } else {
-                id(output_s2).turn_off();
-              }
-
-              if (value & 0b0100) {
-                id(output_s3).turn_on();
-              } else {
-                id(output_s3).turn_off();
-              }
-
-              if (value & 0b1000) {
-                id(output_s4).turn_on();
-              } else {
-                id(output_s4).turn_off();
-              }
-
-              // all outputs are set
-
-              // if, during the reading of sensors, the flag for storing is set, we abbort the loop
-              // so, we dont need to wait in worst case ~200ms
-              if(id(move_to_store_flag)) {
-                break;
-              }
-
-              // let the multiplexer select the sensor to be read
-              delay($delay_before_adc_reading);
-
-              // let the ADC reads the sampels
-              id(current_hall_sensor_1).update(); // update adc value
-              id(current_hall_sensor_2).update(); // update adc value
-              id(current_hall_sensor_3).update(); // update adc value
-              id(current_hall_sensor_4).update(); // update adc value
-
-              // read and write values into array
-              adc_values[value*4    ] = id(current_hall_sensor_1).state;
-              adc_values[value*4 + 1] = id(current_hall_sensor_2).state;
-              adc_values[value*4 + 2] = id(current_hall_sensor_3).state;
-              adc_values[value*4 + 3] = id(current_hall_sensor_4).state;
-            }
-
-            if (!id(move_to_store_flag)) {
-              // Once all 64 values are read, update the global array
-              for (int i = 0; i < 64; i++) {
-                id(voltage_field_current)[i] = adc_values[id(hall_sensor_order)[i]] - id(voltage_field_offset)[i] - id(voltage_field_drift);
-              }
-            }
+          // Convert hardware channel order to board order and remove both calibration offsets.
+          for (int square = 0; square < 64; ++square) {
+            id(voltage_field_current)[square] = adc_values[id(hall_sensor_order)[square]]
+                - id(voltage_field_offset)[square] - id(voltage_field_drift);
           }
 
   # Script: beep_short — helper routine used by the main state machine / UI
@@ -3624,6 +3582,16 @@ script:
       - lambda: |-
           JsonDocument root;
           if (deserializeJson(root, json_str)) return;
+          const auto display_lines = [](const std::string &first, const std::string &second) {
+            // Serialize dynamic text so quotes and backslashes survive the OLED's JSON parser.
+            JsonDocument message;
+            message["n_lines"] = 2;
+            message["line_0"] = first;
+            message["line_1"] = second;
+            std::string text;
+            serializeJson(message, text);
+            return text;
+          };
 
           if (root["type"].is<std::string>() && root["type"].as<std::string>().length() > 0) {
 
@@ -3698,6 +3666,7 @@ script:
               id(game_paused) = false;
               id(game_finished) = false;
               id(lichess_game_running) = true;
+              id(record_game_start).execute();
               id(lichess_reset_sync).execute();
               id(userdefined_request_id).clear();
               id(lichess_challenge_id).clear();
@@ -3733,14 +3702,14 @@ script:
               // we check the white color
               if ( root["color"].as<std::string>() == "white"){
                 id(lichess_is_my_color_white) = true;
-                id(display_message_white) = "{\"n_lines\": 2, \"line_0\": \"" + me + "\", \"line_1\": \"" + id(chess_time_control).current_option() + "\"}";
-                id(display_message_black) = "{\"n_lines\": 2, \"line_0\": \"" + opponent + "\", \"line_1\": \"" + id(chess_time_control).current_option() + "\"}";
+                id(display_message_white) = display_lines(me, id(chess_time_control).current_option());
+                id(display_message_black) = display_lines(opponent, id(chess_time_control).current_option());
               }
               // we check the white color
               if (root["color"].as<std::string>() == "black"){
                 id(lichess_is_my_color_white) = false;
-                id(display_message_white) = "{\"n_lines\": 2, \"line_0\": \"" + opponent + "\", \"line_1\": \"" + id(chess_time_control).current_option() + "\"}";
-                id(display_message_black) = "{\"n_lines\": 2, \"line_0\": \"" + me + "\", \"line_1\": \"" + id(chess_time_control).current_option() + "\"}";
+                id(display_message_white) = display_lines(opponent, id(chess_time_control).current_option());
+                id(display_message_black) = display_lines(me, id(chess_time_control).current_option());
               }
 
               if (id(lichess_resync_required)) {
@@ -3770,7 +3739,8 @@ script:
                   rated_string = ", not rated";
                 }
                 
-                id(display_message_black) = "{\"n_lines\": 2, \"line_0\": \"" + root["opponent"].as<std::string>() + "\", \"line_1\": \"Accept?: "+ root["time_control"].as<std::string>() + rated_string + ", " + root["color"].as<std::string>() + "\"}";
+                id(display_message_black) = display_lines(root["opponent"].as<std::string>(),
+                    "Accept?: " + root["time_control"].as<std::string>() + rated_string + ", " + root["color"].as<std::string>());
                 id(display_message_white) = "{\"n_lines\": 2, \"line_0\": \"" + root["opponent"].as<std::string>() + "\", \"line_1\": \"Accept?: "+ root["time_control"].as<std::string>() + rated_string + ", " + root["color"].as<std::string>() + "\"}";
                 id(oled_show_page_message).execute();
                 id(beep_long).execute();
@@ -3779,37 +3749,25 @@ script:
             }
 
             // ############# challenge declined #############
-            // #######################################
-            if ((root["type"].as<std::string>() == "challengeCanceled" || root["type"].as<std::string>() == "challengeDeclined" ) && (root["id"].as<std::string>().length() == 8) && (root["id"].as<std::string>() == id(lichess_challenge_id))){
-
-                id(beep_long).execute();
-                id(lichess_challenge_id).clear();
-                id(lichess_challenge_outgoing) = false;
-                id(oled_show_page_temporary_message).execute("{\"n_lines\": 2, \"line_0\": \"Challenge canceled\", \"line_1\": \"Id: "+ root["id"].as<std::string>() + "\"}", "both", 2000);
-                id(reset_display_message).execute();              
-                            
-            }
-
-            // ############# joined new arena tournament #############
-            // #######################################
-            if ((root["type"].as<std::string>() == "tournamentJoinedByName") && root["id"].is<std::string>() && (root["id"].as<std::string>().length() == 8)){
-              if (root["status"].as<std::string>() == "success") {
-                id(lichess_tournament_id).publish_state(root["id"].as<std::string>());
-                id(display_message_black) = "{\"n_lines\": 2, \"line_0\": \"Joined: " + id(lichess_tournament_id).state + "\", \"line_1\": \"Start: " + root["starts_in"].as<std::string>() + "\"}";
-                id(display_message_white) = "{\"n_lines\": 2, \"line_0\": \"Joined: " + id(lichess_tournament_id).state + "\", \"line_1\": \"Start: " + root["starts_in"].as<std::string>() + "\"}";
-                id(oled_show_page_message).execute();
-              } else {
-                id(beep_long).execute();
-                id(oled_show_page_temporary_message).execute("{\"n_lines\": 2, \"line_0\": \"WARNING\", \"line_1\": \"Failed to join\"}", "both", 2000);
+            // A name lookup may fail before an arena ID exists. Rejoin replies
+            // are relevant only while they refer to the selected arena.
+            const bool arena_by_name = root["type"] == "tournamentJoinedByName";
+            if (arena_by_name || root["type"] == "tournamentJoinedById") {
+              const auto arena_id = root["id"].as<std::string>();
+              if (arena_by_name || arena_id == id(lichess_tournament_id).state) {
+                if (root["status"] != "success" || arena_id.size() != 8) {
+                  id(beep_long).execute();
+                  id(oled_show_page_temporary_message).execute(
+                      "{\"n_lines\": 2, \"line_0\": \"WARNING\", \"line_1\": \"Failed to join\"}", "both", 2000);
+                } else {
+                  if (arena_by_name) id(lichess_tournament_id).publish_state(arena_id);
+                  const std::string next = arena_by_name
+                      ? "Start: " + root["starts_in"].as<std::string>() : "Waiting for new game";
+                  id(display_message_black) = display_lines("Joined: " + arena_id, next);
+                  id(display_message_white) = id(display_message_black);
+                  id(oled_show_page_message).execute();
+                }
               }
-            }
-
-            // ############# rejoined arena tournament #############
-            // #######################################
-            if ((root["type"].as<std::string>() == "tournamentJoinedById") && root["id"].is<std::string>() && (root["id"].as<std::string>().length() == 8)){
-                id(display_message_black) = "{\"n_lines\": 2, \"line_0\": \"Joined: " + id(lichess_tournament_id).state + "\", \"line_1\": \"Waiting for new game\"}";
-                id(display_message_white) = "{\"n_lines\": 2, \"line_0\": \"Joined: " + id(lichess_tournament_id).state + "\", \"line_1\": \"Waiting for new game\"}";
-                id(oled_show_page_message).execute();
             }
 
             // #######################################
@@ -3841,7 +3799,7 @@ script:
                 part_2 = part_1.substr(maxCharsPerLine, maxCharsPerLine);
                 part_1 = part_1.substr(0, maxCharsPerLine);
               }
-              std::string chat_message = "{\"n_lines\": 2, \"line_0\": \"" + part_1 + "\", \"line_1\": \"" + part_2 + "\"}";
+              const std::string chat_message = display_lines(part_1, part_2);
               id(oled_show_page_temporary_message).execute(chat_message, "otb", 3000);
               id(beep_short).execute();
             }

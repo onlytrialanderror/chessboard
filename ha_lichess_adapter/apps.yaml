@@ -1,4 +1,5 @@
 ---
+# AppDaemon creates the MQTT and Lichess workers through this application entry point.
 LichessApiHandler:
   module: LichessApiHandler
   class: LichessApiHandler

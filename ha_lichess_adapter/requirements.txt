@@ -1,3 +1,4 @@
+# Use the same AppDaemon, Lichess, HTTP and MQTT clients in deployment and host tests.
 appdaemon==4.6.0
 berserk==0.14.0
 httpx==0.29.0
