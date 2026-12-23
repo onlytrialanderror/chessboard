@@ -488,19 +488,24 @@ globals:
     initial_value: '""'
 
   # Lichess API tokens for different players (A, B, C)
-  - id: chessboard_token_a
+  - id: chessboard_token_0
     type: std::string
-    initial_value: !secret chessboard_token_a
-  - id: chessboard_token_b
+    initial_value: !secret chessboard_token_0
+  - id: chessboard_token_1
     type: std::string
-    initial_value: !secret chessboard_token_b
-  - id: chessboard_token_c
+    initial_value: !secret chessboard_token_1
+  - id: chessboard_token_2
     type: std::string
-    initial_value: !secret chessboard_token_c
-  - id: chessboard_token_d
+    initial_value: !secret chessboard_token_2
+  - id: chessboard_token_3
     type: std::string
-    initial_value: !secret chessboard_token_d
-
+    initial_value: !secret chessboard_token_3
+  - id: chessboard_token_4
+    type: std::string
+    initial_value: !secret chessboard_token_4
+  - id: chessboard_token_5
+    type: std::string
+    initial_value: !secret chessboard_token_5
   # Currently active Lichess token (encrypted)
   - id: chessboard_token_current
     type: std::string
@@ -810,7 +815,30 @@ graphical_display_menu:
               - lambda: |-
                   id(lichess_create_new_game).execute();
         - type: command
-          text: !secret chessboard_preset_a
+          text: !secret chessboard_preset_0
+          on_value:
+            then:
+              - lambda: |-
+                  // set main player
+                  auto call_1 = id(lichess_account).make_call();
+                  call_1.set_option(id(lichess_account).at(4).value());
+                  call_1.perform();
+                  // set opponent
+                  auto call_2 = id(lichess_opponent).make_call();
+                  call_2.set_option(id(lichess_opponent).at(14).value());
+                  call_2.perform();
+                  // set otb
+                  auto call_3 = id(lichess_opponent_at_board_select).make_call();
+                  call_3.set_option("yes");
+                  call_3.perform();
+                  // set if rated
+                  auto call_4 = id(lichess_seek_rated).make_call();
+                  call_4.set_option("not rated");
+                  call_4.perform();
+              - delay: 1s
+              - script.execute: lichess_create_new_game
+        - type: command
+          text: !secret chessboard_preset_1
           on_value:
             then:
               - lambda: |-
@@ -832,9 +860,8 @@ graphical_display_menu:
                   call_4.perform();
               - delay: 1s
               - script.execute: lichess_create_new_game
-
         - type: command
-          text: !secret chessboard_preset_b
+          text: !secret chessboard_preset_2
           on_value:
             then:
               - lambda: |-
@@ -856,12 +883,12 @@ graphical_display_menu:
                   call_4.perform();
               - delay: 1s
               - script.execute: lichess_create_new_game
-
+        
         - type: command
-          text: !secret chessboard_preset_c
+          text: !secret chessboard_preset_3
           on_value:
             then:
-              - lambda: |-
+              - lambda: |-                  
                   // set main player
                   auto call_1 = id(lichess_account).make_call();
                   call_1.set_option(id(lichess_account).at(1).value());
@@ -869,29 +896,6 @@ graphical_display_menu:
                   // set opponent
                   auto call_2 = id(lichess_opponent).make_call();
                   call_2.set_option(id(lichess_opponent).at(2).value());
-                  call_2.perform();
-                  // set otb
-                  auto call_3 = id(lichess_opponent_at_board_select).make_call();
-                  call_3.set_option("yes");
-                  call_3.perform();
-                  // set if rated
-                  auto call_4 = id(lichess_seek_rated).make_call();
-                  call_4.set_option("not rated");
-                  call_4.perform();
-              - delay: 1s
-              - script.execute: lichess_create_new_game
-        - type: command
-          text: !secret chessboard_preset_d
-          on_value:
-            then:
-              - lambda: |-
-                  // set main player
-                  auto call_1 = id(lichess_account).make_call();
-                  call_1.set_option(id(lichess_account).at(4).value());
-                  call_1.perform();
-                  // set opponent
-                  auto call_2 = id(lichess_opponent).make_call();
-                  call_2.set_option(id(lichess_opponent).at(5).value());
                   call_2.perform();
                   // set otb
                   auto call_3 = id(lichess_opponent_at_board_select).make_call();
@@ -1546,13 +1550,13 @@ select:
     internal: False
     optimistic: true
     options:
-      - !secret chessboard_player_a
-      - !secret chessboard_player_b
-      - !secret chessboard_player_c
-      - !secret chessboard_player_d
-      - !secret chessboard_player_e
-      - !secret chessboard_player_f
-    initial_option: !secret chessboard_player_e
+      - !secret chessboard_player_0
+      - !secret chessboard_player_1
+      - !secret chessboard_player_2
+      - !secret chessboard_player_3
+      - !secret chessboard_player_4
+      - !secret chessboard_player_5
+    initial_option: !secret chessboard_player_4
     on_value:
       then:
         lambda: |-
@@ -1566,9 +1570,9 @@ select:
     internal: False
     optimistic: true
     options:
-      - !secret chessboard_opponent_a
-      - !secret chessboard_opponent_b
-      - !secret chessboard_opponent_c
+      - !secret chessboard_opponent_0
+      - !secret chessboard_opponent_1
+      - !secret chessboard_opponent_2
       - "random"
       - "AI_1"
       - "AI_2"
@@ -1578,11 +1582,11 @@ select:
       - "AI_6"
       - "AI_7"
       - "AI_8"
-      - !secret chessboard_opponent_d
-      - !secret chessboard_opponent_e
-      - !secret chessboard_opponent_f
-      - !secret chessboard_opponent_g
-    initial_option: !secret chessboard_opponent_f
+      - !secret chessboard_opponent_3
+      - !secret chessboard_opponent_4
+      - !secret chessboard_opponent_5
+      - !secret chessboard_opponent_6
+    initial_option: !secret chessboard_opponent_5
     on_value:
       then:
         lambda: |-
@@ -1690,7 +1694,7 @@ select:
           } else {
             id(lichess_opponent_at_board) = false;
           }
-    initial_option: "no"
+    initial_option: "yes"
     web_server:
       sorting_group_id: sorting_group_lichess
       sorting_weight: 4
@@ -3060,7 +3064,9 @@ script:
             id(lichess_opponent).current_option() == id(lichess_opponent).at(0) ||
             id(lichess_opponent).current_option() == id(lichess_opponent).at(1) ||
             id(lichess_opponent).current_option() == id(lichess_opponent).at(2) ||
-            id(lichess_opponent).current_option() == id(lichess_opponent).at(12));
+            id(lichess_opponent).current_option() == id(lichess_opponent).at(12)||
+            id(lichess_opponent).current_option() == id(lichess_opponent).at(13)||
+            id(lichess_opponent).current_option() == id(lichess_opponent).at(14));
           if ( id(lichess_opponent_at_board) == true && otb_player == false ) {
             // not possible to play "on board"
             auto call = id(lichess_opponent_at_board_select).make_call();
@@ -3456,15 +3462,19 @@ script:
           std::string previous_token_opponent = id(chessboard_token_opponent);
 
           if (*account_index == 0) {
-            id(chessboard_token_current) = id(chessboard_token_a);
+            id(chessboard_token_current) = id(chessboard_token_0);
           } else if (*account_index == 1) {
-            id(chessboard_token_current) = id(chessboard_token_b);
+            id(chessboard_token_current) = id(chessboard_token_1);
           } else if (*account_index == 2) {
-            id(chessboard_token_current) = id(chessboard_token_c);
+            id(chessboard_token_current) = id(chessboard_token_2);
           } else if (*account_index == 3) {
-            id(chessboard_token_current) = id(chessboard_token_d);
+            id(chessboard_token_current) = id(chessboard_token_3);
+          } else if (*account_index == 4) {
+            id(chessboard_token_current) = id(chessboard_token_4);
+          } else if (*account_index == 5) {
+            id(chessboard_token_current) = id(chessboard_token_5);
           } else {
-            id(chessboard_token_current) = id(chessboard_token_d);
+            id(chessboard_token_current) = id(chessboard_token_4);
           }
 
           // encrypt token
@@ -3473,13 +3483,17 @@ script:
 
           // update opponents token
           if (*opponent_index == 0) {
-            id(chessboard_token_opponent) = id(chessboard_token_a);
+            id(chessboard_token_opponent) = id(chessboard_token_0);
           } else if (*opponent_index == 1) {
-            id(chessboard_token_opponent) = id(chessboard_token_b);
+            id(chessboard_token_opponent) = id(chessboard_token_1);
           } else if (*opponent_index == 2) {
-            id(chessboard_token_opponent) = id(chessboard_token_c);
+            id(chessboard_token_opponent) = id(chessboard_token_2);
           } else if (*opponent_index == 12) {
-            id(chessboard_token_opponent) = id(chessboard_token_d);
+            id(chessboard_token_opponent) = id(chessboard_token_3);
+          } else if (*opponent_index == 13) {
+            id(chessboard_token_opponent) = id(chessboard_token_4);
+          } else if (*opponent_index == 14) {
+            id(chessboard_token_opponent) = id(chessboard_token_5);
           } else {
             id(chessboard_token_opponent) = "idle";
           }
