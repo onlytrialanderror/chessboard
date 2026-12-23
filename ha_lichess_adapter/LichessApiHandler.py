@@ -47,8 +47,6 @@ SECRET_PATH = "/config/secrets.yaml"
 # Client/session identifiers for :class:`lichess_components.LichessClientPool`
 CLIENT_NAME_API_MAIN = "client_api_main"
 CLIENT_NAME_API_OPPONENT = "client_api_opponent"
-CLIENT_NAME_BOARD_MAIN = "client_board_main"
-CLIENT_NAME_BOARD_OPPONENT = "client_board_opponent"
 
 
 class LichessApiHandler(hass.Hass):
@@ -65,12 +63,11 @@ class LichessApiHandler(hass.Hass):
         self._token_main = IDLE_LICHESS_TOKEN
         self._token_opponent = IDLE_LICHESS_TOKEN
         self._clients = LichessClientPool(log=self.log)
-        self._worker_board_main = LichessWorkerBoard(True, IDLE_GAME_ID, self.log)
-        self._worker_board_opponent = LichessWorkerBoard(False, IDLE_GAME_ID, self.log)
+        self._worker_board_main = LichessWorkerBoard(IDLE_GAME_ID, self.log)
         self._worker_event = LichessWorkerEvent(IDLE_LICHESS_TOKEN, self.log)
         self._worker_api = LichessWorkerApi(IDLE_GAME_ID, self.log)
         self._workers = (
-            self._worker_api, self._worker_event, self._worker_board_main, self._worker_board_opponent
+            self._worker_api, self._worker_event, self._worker_board_main
         )
 
         self._mqtt = MqttGateway(secrets, self.log)
@@ -127,18 +124,15 @@ class LichessApiHandler(hass.Hass):
             self._worker_event.stop_worker()
             self._worker_board_main.stop_worker()
             self._clients.close(CLIENT_NAME_API_MAIN)
-            self._clients.close(CLIENT_NAME_BOARD_MAIN)
             self._token_main = token
-        self._start_ready_workers()
+        self._start_ready_workers(announce_ready=True)
 
     def _on_mqtt_token_opponent(self, payload: str) -> None:
         token = self._read_token(payload)
         if token != self._token_opponent:
             self.log("Lichess opponent account changed")
             self._worker_api.update_lichess_client_opponent(None)
-            self._worker_board_opponent.stop_worker()
             self._clients.close(CLIENT_NAME_API_OPPONENT)
-            self._clients.close(CLIENT_NAME_BOARD_OPPONENT)
             self._token_opponent = token
         self._start_ready_workers()
 
@@ -154,7 +148,6 @@ class LichessApiHandler(hass.Hass):
         # Record the same target in the API queue and both streams before starting a worker.
         self._worker_api.update_game_id(game_id)
         self._worker_board_main.update_game_id(game_id)
-        self._worker_board_opponent.update_game_id(game_id)
         if refresh:
             # Restarting the main board stream requests a full snapshot for the same game ID.
             self._worker_board_main.stop_worker()
@@ -180,24 +173,24 @@ class LichessApiHandler(hass.Hass):
         return client
 
     # Each incoming status, token or game ID update can complete the prerequisites.
-    def _start_ready_workers(self) -> None:
+    def _start_ready_workers(self, *, announce_ready: bool = False) -> None:
         if not self._board_online:
             return
-        self._worker_api.update_lichess_client_main(self._client_for(CLIENT_NAME_API_MAIN, self._token_main))
+        self._worker_api.update_lichess_client_main(
+            self._client_for(CLIENT_NAME_API_MAIN, self._token_main), self._token_main
+        )
         self._worker_api.update_lichess_client_opponent(
             self._client_for(CLIENT_NAME_API_OPPONENT, self._token_opponent)
         )
-        self._worker_board_main.update_lichess_client(self._client_for(CLIENT_NAME_BOARD_MAIN, self._token_main))
-        self._worker_board_opponent.update_lichess_client(
-            self._client_for(CLIENT_NAME_BOARD_OPPONENT, self._token_opponent)
-        )
+        # The main account sees both sides' moves. A second stream is unnecessary.
+        self._worker_board_main.update_token(self._token_main)
         # Account events need only the main account. Board streams also require an active game ID.
         self._worker_event.update_lichess_token(self._token_main)
-        if self._worker_api.run_worker():
+        started = self._worker_api.run_worker()
+        if started or (announce_ready and self._token_main != IDLE_LICHESS_TOKEN):
             self.publish_response(json.dumps({"type": "mainTokenChanged", "status": "success"}))
         self._worker_event.run_worker()
         self._worker_board_main.run_worker()
-        self._worker_board_opponent.run_worker()
 
     # Stop old runs before releasing sessions so they cannot publish stale board state.
     def _clear_board_state(self) -> None:
@@ -209,8 +202,7 @@ class LichessApiHandler(hass.Hass):
         self._worker_api.update_game_id(IDLE_GAME_ID)
         self._worker_api.update_lichess_client_main(None)
         self._worker_api.update_lichess_client_opponent(None)
-        for worker in (self._worker_board_main, self._worker_board_opponent):
-            worker.update_game_id(IDLE_GAME_ID)
-            worker.update_lichess_client(None)
+        self._worker_board_main.update_game_id(IDLE_GAME_ID)
+        self._worker_board_main.update_token(None)
         self._worker_event.update_lichess_token(IDLE_LICHESS_TOKEN)
         self._clients.close_all()

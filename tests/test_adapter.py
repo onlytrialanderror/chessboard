@@ -1,3 +1,5 @@
+import asyncio
+from contextlib import asynccontextmanager
 import json
 import sys
 import threading
@@ -45,7 +47,7 @@ class HelperTests(unittest.TestCase):
             helpers.takeback({"parameter": "maybe"}, client, "game0001")
         self.assertEqual(client.board.handle_takeback_offer.call_count, 4)
 
-    def test_create_distinguishes_direct_challenge_ai_and_seek(self):
+    def test_create_distinguishes_direct_challenge_and_ai(self):
         client = Mock()
         opponent = Mock()
         client.challenges.create.return_value = {"id": "challeng"}
@@ -53,7 +55,6 @@ class HelperTests(unittest.TestCase):
         for name, kind, expected_id in (
             ("opponent", "challenge", "challeng"),
             ("AI_2", "game", "game0001"),
-            ("random", "seek", "seek"),
         ):
             with self.subTest(name=name):
                 response = json.loads(helpers.createGame(
@@ -135,6 +136,65 @@ class WorkerTests(unittest.TestCase):
         self.worker.perform_api_call(json.dumps({
             "type": "makeMove", "game_id": game_id, "move": move, "request_id": move,
         }))
+
+    def test_public_seek_is_cancellable_and_does_not_block_moves(self):
+        entered = threading.Event()
+        closed = threading.Event()
+
+        class Response:
+            def raise_for_status(self):
+                pass
+
+            async def aiter_lines(self):
+                entered.set()
+                await asyncio.Event().wait()
+                yield ""
+
+        class Client:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                pass
+
+            @asynccontextmanager
+            async def stream(self, *args, **kwargs):
+                try:
+                    yield Response()
+                finally:
+                    closed.set()
+
+        self.worker.update_game_id("idle")
+        self.worker.update_lichess_client_main(self.client, "fixture-token")
+        with patch.object(components.httpx, "AsyncClient", return_value=Client()):
+            self.worker.perform_api_call(
+                '{"type":"createGame","opponentname":"random","request_id":"seek1"}'
+            )
+            self.assertTrue(entered.wait(3))
+            self.worker.perform_api_call(
+                '{"type":"createGame","opponentname":"random","request_id":"seek2"}'
+            )
+            self.assertEqual(self.responses[-1]["status"], "failed")
+            self.assertEqual(self.responses[-1]["request_id"], "seek2")
+
+            self.delivered.clear()
+            self.worker.update_game_id("game0001")
+            self.send_move("e2e4", "game0001")
+            self.assertTrue(self.delivered.wait(3))
+            self.assertEqual(self.responses[-1]["type"], "moveResult")
+            self.assertEqual(self.responses[-1]["status"], "success")
+            self.assertTrue(closed.wait(3))
+
+    def test_start_commands_reply_while_the_worker_is_offline(self):
+        self.worker.stop_worker()
+        for request, reply in (
+            ("createGame", "createdGameId"), ("acceptChallenge", "acceptChallenge"),
+            ("joinTournamentByName", "tournamentJoinedByName"),
+        ):
+            self.worker.perform_api_call(json.dumps({"type": request, "request_id": request}))
+            self.assertEqual(self.responses[-1]["type"], reply)
+            self.assertEqual(self.responses[-1]["request_id"], request)
+            self.assertEqual(self.responses[-1]["status"], "failed")
 
     def test_queued_requests_use_original_game_generation(self):
         in_flight = threading.Event()
@@ -294,6 +354,52 @@ class AdapterStartupTests(unittest.TestCase):
                         self.assertIsNone(fake_app._worker_api._requests)
                     finally:
                         fake_app.terminate()
+
+    def test_mqtt_connect_starts_the_background_loop(self):
+        gateway = components.MqttGateway({}, Mock())
+        gateway._client = Mock()
+        gateway.connect_and_loop((("chessboard/status", 0),))
+        gateway._client.connect.assert_not_called()
+        gateway._client.connect_async.assert_called_once()
+        gateway._client.loop_start.assert_called_once()
+
+    def test_board_worker_closes_an_idle_response_when_refreshed(self):
+        entered = threading.Event()
+        released = threading.Event()
+
+        class Heartbeats:
+            def raise_for_status(self):
+                pass
+
+            async def aiter_lines(self):
+                entered.set()
+                yield ""
+                await asyncio.Event().wait()
+
+        class Client:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                pass
+
+            @asynccontextmanager
+            async def stream(self, *args, **kwargs):
+                try:
+                    yield Heartbeats()
+                finally:
+                    released.set()
+
+        worker = components.LichessWorkerBoard(log=Mock())
+        worker.update_game_id("game0001")
+        worker.update_token("fixture-token")
+        with patch.object(components.httpx, "AsyncClient", return_value=Client()):
+            worker.run_worker()
+            try:
+                self.assertTrue(entered.wait(3))
+            finally:
+                worker.stop_worker()
+            self.assertTrue(released.wait(3))
 
     def test_mqtt_callback_does_not_replay_retained_commands_or_log_payload(self):
         log = Mock()

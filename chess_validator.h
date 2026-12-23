@@ -679,11 +679,10 @@ INVALID_REASON is_move_invalid(const TableState *position, const char *move) {
     if (!move || !is_uci_move(move)) return INVALID_UNIT_MOVE;
     const int source = get_index_from_notation(move);
     const int target = get_index_from_notation(move + 2);
-    if (move[4]) {
-        const int piece = position->map[source];
-        const int promotion_rank = piece & COLOR_WHITE ? 0 : 7;
-        if (!(piece & TYPE_PAWN) || target / 8 != promotion_rank) return INVALID_UNIT_MOVE;
-    }
+    const int piece = position->map[source];
+    const int promotion_rank = piece & COLOR_WHITE ? 0 : 7;
+    const bool promotion = (piece & TYPE_PAWN) && target / 8 == promotion_rank;
+    if (promotion != (move[4] != '\0')) return INVALID_UNIT_MOVE;
     return is_move_invalid(position, source, target);
 }
 
@@ -803,33 +802,67 @@ bool            is_check_mate( const char* fen_string ){
     return get_table_state(fen_string, &ts) && is_check_mate(&ts);
 }
 
+// A material-based test for whether the given side can ever give mate.
+// The defender's pieces can help by blocking its own king's escape squares.
+bool has_insufficient_mating_material(const TableState &position, int color) {
+    int own_pieces = 0;
+    int opposing_pieces = 0;
+    int own_knights = 0;
+    int bishop_square_colors = 0;
+    for (int index = 0; index < 64; ++index) {
+        const int square = position.map[index];
+        if (square & color) {
+            if (square & (TYPE_PAWN | TYPE_ROOK | TYPE_QUEEN)) return false;
+            own_pieces |= square;
+            if (square & TYPE_KNIGHT) ++own_knights;
+        } else {
+            opposing_pieces |= square;
+        }
+        if (square & TYPE_BISHOP) bishop_square_colors |= 1 << ((index / 8 + index % 8) % 2);
+    }
+
+    if (own_knights) {
+        // A lone knight cannot mate a king supported only by queens. Two knights can mate.
+        return own_knights == 1 && !(own_pieces & TYPE_BISHOP) &&
+               !(opposing_pieces & (TYPE_PAWN | TYPE_ROOK | TYPE_KNIGHT | TYPE_BISHOP));
+    }
+    if (own_pieces & TYPE_BISHOP) {
+        // Bishops confined to one square color cannot mate without a defending pawn or knight.
+        return bishop_square_colors != 3 && !(opposing_pieces & (TYPE_PAWN | TYPE_KNIGHT));
+    }
+    return true;  // A bare king cannot give check.
+}
+
+// A short forced line can exhaust the mating material even when the current
+// position contains a major piece. Multiple replies require a wider search.
+bool cannot_mate_in_forced_line(const TableState &position, int color, int remaining = 4) {
+    if (has_insufficient_mating_material(position, color)) return true;
+    if (remaining == 0) return false;
+
+    TableState replies = position;
+    fill_valid_moves(&replies);
+    const auto *move = replies.first;
+    if (!move) {
+        return !is_king_in_check(&replies, replies.next_color_to_play) ||
+               replies.next_color_to_play == color;
+    }
+    if (move->next) return false;
+    const int piece = replies.map[move->source_index];
+    const int promotion_rank = piece & COLOR_WHITE ? 0 : 7;
+    // The generator stores promotion targets once, but there are four possible replies.
+    if ((piece & TYPE_PAWN) && move->target_index / 8 == promotion_rank) return false;
+    const auto after = apply_move(&replies, move->source_index, move->target_index, TYPE_QUEEN);
+    return cannot_mate_in_forced_line(after, color, remaining - 1);
+}
+
 DRAW_REASON     get_draw_reason( TableState* ptr_table_state ){
     // Checkmate on the final halfmove takes precedence over the 75-move draw.
     if (ptr_table_state->half_move_clock >= 150) {
         return is_check_mate(ptr_table_state) ? DRAW_REASON::NO_DRAW : DRAW_REASON::SEVENTYFIVE_MOVES;
     }
 
-    int knights = 0;
-    int bishops_on_light_squares = 0;
-    int bishops_on_dark_squares = 0;
-    bool has_pawn_rook_or_queen = false;
-    for (int index = 0; index < 64; ++index) {
-        const int square = ptr_table_state->map[index];
-        if (square & (TYPE_PAWN | TYPE_ROOK | TYPE_QUEEN)) {
-            has_pawn_rook_or_queen = true;
-            break;
-        }
-        if (square & TYPE_KNIGHT) ++knights;
-        if (square & TYPE_BISHOP) {
-            if ((index / 8 + index % 8) % 2 == 0) ++bishops_on_light_squares;
-            else ++bishops_on_dark_squares;
-        }
-    }
-    const int bishops = bishops_on_light_squares + bishops_on_dark_squares;
-    // Recognize bare kings, a lone minor piece, or bishops confined to one square color.
-    if (!has_pawn_rook_or_queen &&
-        (bishops + knights <= 1 ||
-         (knights == 0 && (bishops_on_light_squares == 0 || bishops_on_dark_squares == 0)))) {
+    if (has_insufficient_mating_material(*ptr_table_state, COLOR_WHITE) &&
+        has_insufficient_mating_material(*ptr_table_state, COLOR_BLACK)) {
         return DRAW_REASON::INSUFFICIENT_MATERIAL;
     }
 
@@ -837,6 +870,11 @@ DRAW_REASON     get_draw_reason( TableState* ptr_table_state ){
     if( !is_king_in_check(ptr_table_state,ptr_table_state->next_color_to_play) && ptr_table_state->first==nullptr )
         return DRAW_REASON::STALEMATE;
 
+    if (ptr_table_state->first && !ptr_table_state->first->next &&
+        cannot_mate_in_forced_line(*ptr_table_state, COLOR_WHITE) &&
+        cannot_mate_in_forced_line(*ptr_table_state, COLOR_BLACK)) {
+        return DRAW_REASON::INSUFFICIENT_MATERIAL;
+    }
     return DRAW_REASON::NO_DRAW;
 }
 

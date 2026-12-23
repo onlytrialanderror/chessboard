@@ -6,6 +6,7 @@ This module contains small building blocks used by an AppDaemon integration:
 - Worker threads to stream board state/events and to serialize API calls
 """
 
+import asyncio
 import berserk
 from berserk.exceptions import ResponseError
 import threading
@@ -35,7 +36,7 @@ def _default_log(msg: str, level: str = "INFO") -> None:
 
 class LichessSession(berserk.TokenSession):
     def request(self, *args, **kwargs):
-        # Bound inactive reads so a cancelled stream can release its connection.
+        # Bound ordinary API calls. Streaming requests have a separate cancellation path.
         kwargs.setdefault("timeout", (5, 25))
         return super().request(*args, **kwargs)
 
@@ -194,7 +195,7 @@ class MqttGateway:
         """
         self._subscriptions = subscriptions
         self._client.reconnect_delay_set(min_delay=1, max_delay=30)
-        self._client.connect(self._host, self._port, keepalive=60)
+        self._client.connect_async(self._host, self._port, keepalive=60)
         self._client.loop_start()
 
     def publish(self, topic: str, payload: str, qos: int = 0, retain: bool = False) -> None:
@@ -259,6 +260,25 @@ class MqttGateway:
                 self._log(f"MQTT handler failed for {msg.topic} ({type(error).__name__})", level="WARNING")
 
 
+def _run_until_stopped(stop, operation):
+    """Cancel HTTP reads and close the response when a worker is superseded."""
+
+    async def run():
+        task = asyncio.create_task(operation())
+        try:
+            while not stop.is_set():
+                done, _ = await asyncio.wait({task}, timeout=0.1)
+                if done:
+                    return await task
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    if not stop.is_set():
+        return asyncio.run(run())
+
+
 class _StreamWorker:
     """Own a cancellation event and immutable inputs for each stream run."""
 
@@ -296,49 +316,61 @@ class _StreamWorker:
                 self._publish(json.dumps(event))
 
 
-class LichessWorkerBoard(_StreamWorker):
-    def __init__(self, main_worker=False, idle_game_id="idle", log=lh.default_log):
+class _LichessStreamWorker(_StreamWorker):
+    def _stream(self, stop, token, endpoint, process):
+        async def receive():
+            async with httpx.AsyncClient(timeout=httpx.Timeout(25.0, connect=5.0)) as client:
+                async with client.stream(
+                    "GET", f"https://lichess.org/api/{endpoint}",
+                    headers={"Authorization": f"Bearer {token}"},
+                ) as response:
+                    response.raise_for_status()
+                    async for line in response.aiter_lines():
+                        if stop.is_set() or (line and process(stop, json.loads(line))):
+                            return True
+            return False
+
+        while not stop.is_set():
+            try:
+                # A terminal game event ends the run. EOF on its own merits a reconnect.
+                if _run_until_stopped(stop, receive):
+                    return
+            except Exception as error:
+                if not stop.is_set():
+                    self._log(f"Lichess stream interrupted ({type(error).__name__})", level="WARNING")
+            stop.wait(3)
+
+
+class LichessWorkerBoard(_LichessStreamWorker):
+    def __init__(self, idle_game_id="idle", log=lh.default_log):
         super().__init__(log)
-        self._main_worker = main_worker
         self._idle_game_id = idle_game_id
         self._current_game_id = idle_game_id
-        self._client = None
+        self._token = None
 
     def update_game_id(self, game_id):
         if game_id != self._current_game_id:
             self.stop_worker()
             self._current_game_id = game_id
 
-    def update_lichess_client(self, client):
-        if client is not self._client:
+    def update_token(self, token):
+        if token != self._token:
             self.stop_worker()
-            self._client = client
+            self._token = token
 
     def run_worker(self):
-        if self._client is not None and self._current_game_id not in ("", self._idle_game_id):
-            self._start(self._stream, self._client, self._current_game_id)
+        game_id = self._current_game_id
+        if not self._token or self._token == "idle" or game_id == self._idle_game_id:
+            return
 
-    def _stream(self, stop, client, game_id):
-        while not stop.is_set():
-            try:
-                stream = client.board.stream_game_state(game_id)
-                try:
-                    for event in stream:
-                        if stop.is_set():
-                            return
-                        if self._main_worker:
-                            self._publish_current(stop, lh.reduce_response_board(game_id, event))
-                        if lh.check_game_over(event):
-                            return
-                finally:
-                    stream.close()
-            except Exception as error:
-                if not stop.is_set():
-                    self._log(f"Board stream interrupted ({type(error).__name__})", level="WARNING")
-            stop.wait(3)
+        def process(stop, event):
+            self._publish_current(stop, lh.reduce_response_board(game_id, event))
+            return lh.check_game_over(event)
+
+        self._start(self._stream, self._token, f"board/game/stream/{game_id}", process)
 
 
-class LichessWorkerEvent(_StreamWorker):
+class LichessWorkerEvent(_LichessStreamWorker):
     def __init__(self, idle_token="idle", log=lh.default_log):
         super().__init__(log)
         self._idle_token = idle_token
@@ -351,32 +383,22 @@ class LichessWorkerEvent(_StreamWorker):
 
     def run_worker(self):
         if self._token and self._token != self._idle_token:
-            self._start(self._stream, self._token)
+            self._start(self._stream, self._token, "stream/event", self._process)
 
-    def _stream(self, stop, token):
-        while not stop.is_set():
-            try:
-                with httpx.stream(
-                    "GET",
-                    "https://lichess.org/api/stream/event",
-                    headers={"Authorization": f"Bearer {token}"},
-                    timeout=httpx.Timeout(20.0, connect=5.0),
-                ) as response:
-                    response.raise_for_status()
-                    for line in response.iter_lines():
-                        if stop.is_set():
-                            return
-                        if line:
-                            event = lh.reduce_response_event(json.loads(line))
-                            if event is not None:
-                                self._publish_current(stop, event)
-            except Exception as error:
-                if not stop.is_set():
-                    self._log(f"Lichess event stream interrupted ({type(error).__name__})", level="WARNING")
-            stop.wait(3)
+    def _process(self, stop, event):
+        reduced = lh.reduce_response_event(event)
+        if reduced is not None:
+            self._publish_current(stop, reduced)
+        return False
 
 
 _MOVE_CALLS = {"makeMove", "makeMoveOpponent"}
+_START_CALL_REPLIES = {
+    "createGame": "createdGameId",
+    "acceptChallenge": "acceptChallenge",
+    "joinTournamentByName": "tournamentJoinedByName",
+    "joinTournamentById": "tournamentJoinedById",
+}
 _OPPONENT_CALLS = {"makeMoveOpponent", "resignOpponent", "drawOpponent"}
 _GAME_CALLS = _MOVE_CALLS | _OPPONENT_CALLS | {
     "abort", "resign", "claim-victory", "draw", "takeback", "writeChatMessage",
@@ -400,6 +422,8 @@ class LichessWorkerApi:
         self._idle_game_id = idle_game_id
         self._game_id = idle_game_id
         self._game_generation = 0
+        self._seek_stop = None
+        self._main_token = None
         self._main_client = None
         self._opponent_client = None
         self._log = log
@@ -416,12 +440,17 @@ class LichessWorkerApi:
     def update_game_id(self, game_id):
         with self._lock:
             if game_id != self._game_id:
+                if game_id != self._idle_game_id:
+                    self._cancel_seek()
                 self._game_id = game_id
                 self._game_generation += 1
 
-    def update_lichess_client_main(self, client):
+    def update_lichess_client_main(self, client, token=None):
         with self._lock:
+            if client is not self._main_client:
+                self._cancel_seek()
             self._main_client = client
+            self._main_token = token
 
     def update_lichess_client_opponent(self, client):
         with self._lock:
@@ -443,8 +472,53 @@ class LichessWorkerApi:
             self._thread.start()
             return True
 
+    def _cancel_seek(self):
+        if self._seek_stop is not None:
+            self._seek_stop.set()
+            self._seek_stop = None
+
+    def _seek(self, request, token, stop):
+        data = request.data
+
+        def reply(reply_type, status):
+            with self._lock:
+                if self._seek_stop is stop and self._publish:
+                    self._publish(json.dumps({
+                        "type": reply_type, "status": status, "kind": "seek", "id": "seek",
+                        "request_id": data.get("request_id"),
+                    }))
+
+        async def receive():
+            async with asyncio.timeout(115):
+                async with httpx.AsyncClient(timeout=httpx.Timeout(25.0, connect=5.0)) as client:
+                    async with client.stream(
+                        "POST", "https://lichess.org/api/board/seek",
+                        headers={"Authorization": f"Bearer {token}"},
+                        data={
+                            "time": data.get("time_m", 15), "increment": data.get("increment", 0),
+                            "rated": str(bool(data.get("rated"))).lower(),
+                            "variant": "standard", "color": data.get("color", "random"),
+                        },
+                    ) as response:
+                        response.raise_for_status()
+                        reply("createdGameId", "success")
+                        async for _ in response.aiter_lines():
+                            pass
+
+        try:
+            _run_until_stopped(stop, receive)
+        except Exception as error:
+            if not stop.is_set():
+                self._log(f"Lichess seek ended ({type(error).__name__})", level="WARNING")
+                reply("seekFailed", "failed")
+        finally:
+            with self._lock:
+                if self._seek_stop is stop:
+                    self._seek_stop = None
+
     def stop_worker(self):
         with self._lock:
+            self._cancel_seek()
             if self._requests is not None:
                 self._stop.set()
                 self._requests.put(None)
@@ -463,15 +537,27 @@ class LichessWorkerApi:
             return
 
         with self._lock:
+            if call_type == "cancelSeek":
+                self._cancel_seek()
+                return
             game_id = data.get("game_id", self._game_id) if call_type in _GAME_CALLS else None
             # Capture the sessions and game generation when the command enters the queue.
             request = _ApiRequest(
                 data, call_type, self._main_client, self._opponent_client, game_id, self._game_generation
             )
             if self._requests is not None:
-                self._requests.put(request)
-                return
-        self._move_result(request, "failed")
+                if call_type == "createGame" and data.get("opponentname") == "random":
+                    if self._seek_stop is None and self._main_token and self._game_id == self._idle_game_id:
+                        self._seek_stop = threading.Event()
+                        threading.Thread(
+                            target=self._seek, args=(request, self._main_token, self._seek_stop),
+                            daemon=True,
+                        ).start()
+                        return
+                else:
+                    self._requests.put(request)
+                    return
+        self._report_failed_request(request)
 
     # Use identity for client sessions so a replacement invalidates queued calls.
     def _matches_context(self, request):
@@ -483,7 +569,10 @@ class LichessWorkerApi:
             return False
         if request.call_type in _OPPONENT_CALLS:
             return request.opponent_client is not None and request.opponent_client is self._opponent_client
-        if request.call_type == "createGame" and request.opponent_client is not self._opponent_client:
+        if request.call_type == "createGame" and (
+            request.opponent_client is not self._opponent_client or self._game_id != self._idle_game_id
+            or request.game_generation != self._game_generation
+        ):
             return False
         return request.main_client is not None and request.main_client is self._main_client
 
@@ -495,7 +584,7 @@ class LichessWorkerApi:
             with self._lock:
                 current = self._matches_context(request)
             if not current:
-                self._move_result(request, "failed")
+                self._report_failed_request(request)
                 continue
             response = None
             try:
@@ -514,8 +603,20 @@ class LichessWorkerApi:
                 if stop.is_set() or not self._matches_context(request):
                     continue
                 if response is not None and self._publish is not None:
-                    self._publish(response)
+                    reply = json.loads(response)
+                    reply["request_id"] = request.data.get("request_id")
+                    self._publish(json.dumps(reply))
+                elif status != "success" and request.call_type in _START_CALL_REPLIES:
+                    self._report_failed_request(request)
                 self._move_result(request, status)
+
+    def _report_failed_request(self, request):
+        if request.call_type in _START_CALL_REPLIES and self._publish is not None:
+            self._publish(json.dumps({
+                "type": _START_CALL_REPLIES[request.call_type], "status": "failed",
+                "id": request.data.get("id"), "request_id": request.data.get("request_id"),
+            }))
+        self._move_result(request, "failed")
 
     # The firmware correlates this API reply by request ID and commits via the board stream.
     def _move_result(self, request, status):
