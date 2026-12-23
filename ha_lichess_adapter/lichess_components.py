@@ -18,7 +18,7 @@ import ssl
 import httpx
 import lichess_helpers as lh
 
-CA_CERT_PATH = "/config/hivemq.pem"
+CA_CERT_PATH = "/config/mqttcert.pem"
 
 
 def _default_log(msg: str, level: str = "INFO") -> None:
