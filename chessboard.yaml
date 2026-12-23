@@ -157,7 +157,7 @@ substitutions:
   hall_sensor_intervall_game: 250ms
   hall_sensor_intervall_idle: 500ms
   delay_before_adc_reading: '2'
-  debug_sensor_hide: true
+  debug_sensor_hide: false
 
 # -----------------------------------------------------------------------------
 # I²C bus configuration
@@ -2415,9 +2415,7 @@ script:
           // Write the seven required PGN tags first. A local board has no site or round metadata.
           const std::string result = id(game_finished) ? id(game_result) : "*";
           std::string header = "[Event \"Chessboard Game\"]\n";
-          header += "[Site \"?\"]\n";
           header += "[Date \"" + date + "\"]\n";
-          header += "[Round \"?\"]\n";
           header += "[White \"Chessboard-Player A\"]\n";
           header += "[Black \"Chessboard-Player B\"]\n";
           header += "[Result \"" + result + "\"]\n";
