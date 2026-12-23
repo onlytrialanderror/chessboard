@@ -154,7 +154,7 @@ substitutions:
   # shorter delay and high amount of samples works best
   adc_n_sampels: '40'
   attenuation_value: 12dB
-  hall_sensor_intervall_game: 300ms
+  hall_sensor_intervall_game: 250ms
   hall_sensor_intervall_idle: 500ms
   delay_before_adc_reading: '2'
   debug_sensor_hide: true
@@ -881,6 +881,29 @@ graphical_display_menu:
               - delay: 1s
               - script.execute: lichess_create_new_game
         - type: command
+          text: !secret chessboard_preset_d
+          on_value:
+            then:
+              - lambda: |-
+                  // set main player
+                  auto call_1 = id(lichess_account).make_call();
+                  call_1.set_option(id(lichess_account).at(4).value());
+                  call_1.perform();
+                  // set opponent
+                  auto call_2 = id(lichess_opponent).make_call();
+                  call_2.set_option(id(lichess_opponent).at(5).value());
+                  call_2.perform();
+                  // set otb
+                  auto call_3 = id(lichess_opponent_at_board_select).make_call();
+                  call_3.set_option("yes");
+                  call_3.perform();
+                  // set if rated
+                  auto call_4 = id(lichess_seek_rated).make_call();
+                  call_4.set_option("not rated");
+                  call_4.perform();
+              - delay: 1s
+              - script.execute: lichess_create_new_game
+        - type: command
           text: 'Accept challenge'
           on_value:
             then:
@@ -1527,7 +1550,9 @@ select:
       - !secret chessboard_player_b
       - !secret chessboard_player_c
       - !secret chessboard_player_d
-    initial_option: !secret chessboard_player_b
+      - !secret chessboard_player_e
+      - !secret chessboard_player_f
+    initial_option: !secret chessboard_player_e
     on_value:
       then:
         lambda: |-
@@ -1557,7 +1582,7 @@ select:
       - !secret chessboard_opponent_e
       - !secret chessboard_opponent_f
       - !secret chessboard_opponent_g
-    initial_option: random
+    initial_option: !secret chessboard_opponent_f
     on_value:
       then:
         lambda: |-
@@ -1586,7 +1611,7 @@ select:
     options:
       - "rated"
       - "not rated"
-    initial_option: "rated"
+    initial_option: "not rated"
     web_server:
       sorting_group_id: sorting_group_lichess
       sorting_weight: 6
