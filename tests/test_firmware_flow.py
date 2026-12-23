@@ -34,7 +34,7 @@ class StoreMoveTests(unittest.TestCase):
 #define ESP_LOGW(...) ((void)0)
 bool move_to_store_flag = false, game_running = true, game_finished = false, game_paused = false;
 bool lichess_game_running = false, lichess_snapshot_ready = true, lichess_restore_before_retry = false;
-bool lichess_is_my_color_white = true, lichess_opponent_at_board = false, validator_enabled = true;
+bool lichess_is_my_color_white = true, lichess_game_otb = false, validator_enabled = true;
 bool lichess_resync_required = false;
 std::string current_move_uci_lichess, default_pawn_promotion_to = "Q", display_message_white, display_message_black;
 int oled_white_acitve_page = 0, oled_black_acitve_page = 0;
@@ -50,17 +50,18 @@ const std::string start_fen = chess_validator::to_fen_string(&game.committed);
 const std::string e4_fen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1";
 std::string lichess_pending_move, last_move_white, last_move_black, last_move_pgn;
 std::vector<std::string> fen_position_history, lichess_played_moves, lichess_server_moves;
-std::array<int, 64> raw_position_current{};
+std::array<int, 64> raw_position_current{}, reset_scan_candidate{};
 std::array<float, 64> physical_board{}, voltage_field_current{}, voltage_field_offset{},
     voltage_field_detection_threshold{};
 std::array<int, 64> hall_sensor_order{};
 uint32_t loop_durations_hall[1]{}, loop_durations_calc[1]{};
 float voltage_field_drift = 0, loop_min_voltage_occupied[1]{}, loop_max_voltage_non_occupied[1]{};
 int loop_max_deviation_field_idx[1]{};
-bool debug_mode = false;
+bool debug_mode = false, hall_scan_valid = false;
+int reset_scan_count = 0;
 int median_array_index = 0;
 int written_pgn_moves = 0, expected_fullmove = 1;
-std::string outcome;
+std::string outcome, outcome_reason;
 std::string game_result, pgn_history = "1. e4", full_pgn;
 const int time_control_duration = 900;
 std::time_t game_started_at = 0, wall_time = 0;
@@ -96,7 +97,7 @@ struct Adc {
     float state = 0;
     void update() {
         const int address = output_s1.on + 2 * output_s2.on + 4 * output_s3.on + 8 * output_s4.on;
-        state = physical_board[4 * address + input];
+        state = 2.5f + physical_board[4 * address + input];
     }
 } current_hall_sensor_1{0}, current_hall_sensor_2{1},
   current_hall_sensor_3{2}, current_hall_sensor_4{3};
@@ -113,8 +114,9 @@ struct WhiteLED {
     void execute() { white_led = color; }
 } led_white_green{'g'}, led_white_red{'r'};
 struct {
-    void execute(const std::string &result, const std::string &) {
+    void execute(const std::string &result, const std::string &reason) {
         outcome = result;
+        outcome_reason = reason;
         game_running = false;
         game_finished = true;
         move_to_store_flag = false;
@@ -192,7 +194,10 @@ LOOP_ACTION
 }
 
 void press_clock(bool white) {
+    [&]() {
 CLOCK_BUTTON_ACTION
+    }();
+    if (move_to_store_flag && !game.preview) main_loop();
 }
 
 void set_physical_board() {
@@ -258,6 +263,40 @@ void test_castling_transition() {
     assert(!game.preview && last_move_pgn == "O-O" && written_pgn_moves == 1);
 }
 
+void test_time_forfeit() {
+    const auto expire_clock = [](const char *fen, bool white) {
+        assert(chess_validator::get_table_state(fen, &game.committed));
+        outcome.clear();
+        outcome_reason.clear();
+        game_running = true;
+        game_finished = false;
+        move_to_store_flag = false;
+        clock_white_ms = white ? 5 : 100;
+        clock_black_ms = white ? 100 : 5;
+        clock_updated_at = fake_now;
+        fake_now += 5;
+        settle_clock.execute();
+    };
+
+    expire_clock("4k3/8/8/8/8/8/Q7/4K3 w - - 0 1", true);
+    assert(game_finished && outcome == "1/2-1/2");
+    assert(outcome_reason == "Time expired with insufficient mating material");
+
+    expire_clock("4k3/q7/8/8/8/8/8/1N2K3 b - - 0 1", false);
+    assert(game_finished && outcome == "1/2-1/2");
+
+    expire_clock("r3k3/8/8/8/8/8/P7/4K3 w - - 0 1", true);
+    assert(game_finished && outcome == "0-1" && outcome_reason == "Won by time");
+    expire_clock("4k3/p7/8/8/8/8/8/R3K3 b - - 0 1", false);
+    assert(game_finished && outcome == "1-0" && outcome_reason == "Won by time");
+
+    // The local clock may display zero online while the board waits for Lichess's result.
+    lichess_game_running = true;
+    lichess_server_moves = {"e2e4", "e7e5"};
+    expire_clock("4k3/8/8/8/8/8/Q7/4K3 w - - 0 1", true);
+    assert(clock_white_ms == 0 && game_running && !game_finished && outcome.empty());
+}
+
 void test_online_move_display() {
     assert(chess_validator::get_table_state("4k3/8/8/8/8/8/4K3/R6R w - - 0 1", &game.committed));
     game_running = true;
@@ -287,7 +326,46 @@ void test_online_move_display() {
     assert(display_message_black == R"({"n_lines": 1, "line_0": "Kf7"})");
 }
 
+void test_early_press_and_adc_failure() {
+    lichess_game_running = false;
+    game_running = true;
+    game_finished = false;
+    game.committed = chessboard_logic::starting_position();
+    game.preview.reset();
+    move_to_store_flag = false;
+    expected_fullmove = 1;
+    written_pgn_moves = 0;
+    clock_updated_at = 0;
+    clock_white_ms = 5010;
+    fake_now = 5009;
+    sense_move("e2e4", 1);
+    press_clock(true);
+    main_loop();
+    assert(last_move_pgn == "e4" && written_pgn_moves == 1 && !game_finished);
+
+    const float drift = voltage_field_drift;
+    set_physical_board();
+    physical_board[24] = std::nanf("");
+    main_loop();
+    assert(!hall_scan_valid && !game_finished && voltage_field_drift == drift);
+    set_physical_board();
+    for (int square = 0; square < 64; square += 4) physical_board[square] = -2.5f;
+    main_loop();
+    assert(!hall_scan_valid && !game_finished);
+    set_physical_board();
+    main_loop();
+    assert(hall_scan_valid && !game_finished);
+
+    physical_board.fill(0.0f);
+    main_loop();
+    main_loop();
+    assert(!game_finished);
+    main_loop();
+    assert(game_finished && outcome_reason == "Board reset");
+}
+
 int main() {
+    voltage_field_offset.fill(2.5f);
     voltage_field_detection_threshold.fill(0.5f);
     for (int square = 0; square < 64; ++square) hall_sensor_order[square] = square;
 
@@ -391,7 +469,14 @@ int main() {
     assert(full_pgn.find("[UTCDate") == std::string::npos);
 
     test_castling_transition();
+    test_time_forfeit();
     test_online_move_display();
+    test_early_press_and_adc_failure();
+    assert(chessboard_logic::online_pgn({"f2f3", "e7e5", "g2g4", "d8h4"}) ==
+           "1. f3 e5 2. g4 Qh4#");
+    chess_validator::TableState dead;
+    assert(chess_validator::get_table_state("8/8/8/8/8/2k5/8/Kq6 w - - 0 1", &dead));
+    assert(chess_validator::cannot_mate_in_forced_line(dead, chess_validator::COLOR_BLACK));
 }
 """
         with tempfile.TemporaryDirectory() as directory:

@@ -74,7 +74,7 @@ wifi:
 # -----------------------------------------------------------------------------
 http_request:
   timeout: 10s
-  verify_ssl: false
+  verify_ssl: true
 
 # -----------------------------------------------------------------------------
 # MQTT client configuration
@@ -103,6 +103,7 @@ mqtt:
     then:
       - lambda: |-
           id(lichess_snapshot_ready) = false;
+          id(lichess_adapter_ready) = false;
 
 # -----------------------------------------------------------------------------
 # Captive portal for fallback AP
@@ -343,6 +344,19 @@ globals:
       }
 
   # Global drift value for voltage readings (for calibration)
+  - id: hall_scan_valid
+    type: bool
+    initial_value: 'false'
+  - id: reset_scan_candidate
+    type: std::array<int, 64>
+  - id: reset_scan_count
+    type: int
+    initial_value: '0'
+  - id: active_time_control
+    type: std::string
+  - id: pgn_deliveries
+    type: int
+    initial_value: '0'
   - id: voltage_field_drift
     type: float
     initial_value: '0.00'
@@ -634,6 +648,31 @@ globals:
   - id: current_request_id
     type: std::string
     initial_value: '""'
+  - id: lichess_adapter_ready
+    type: bool
+    initial_value: 'false'
+  - id: lichess_start_action
+    type: std::string
+  - id: lichess_start_started_at
+    type: uint32_t
+    initial_value: '0'
+  - id: lichess_start_resource
+    type: std::string
+  - id: lichess_challenger
+    type: std::string
+  - id: lichess_start_opponent
+    type: std::string
+  - id: lichess_start_otb
+    type: bool
+    initial_value: 'false'
+  - id: lichess_game_offer
+    type: std::string
+  - id: lichess_refresh_token_selection
+    type: bool
+    initial_value: 'false'
+  - id: lichess_game_otb
+    type: bool
+    initial_value: 'false'
   - id: userdefined_request_id
     type: std::string
     initial_value: '""'
@@ -671,9 +710,17 @@ interval:
   - interval: 3000ms
     then:
       - lambda: |-
-          // Retry account publication if the initial values arrived before MQTT was ready.
-          if (id(lichess_token_main).state == "idle" || id(lichess_token_main).state == "") {
+          // Retry account publication at startup or apply a selection deferred during a game.
+          if (id(lichess_refresh_token_selection) ||
+              id(lichess_token_main).state == "idle" || id(lichess_token_main).state.empty()) {
+            id(lichess_refresh_token_selection) = false;
             id(update_lichess_token).execute(true);
+          }
+          if (!id(lichess_start_action).empty()) {
+            const uint32_t limit = id(lichess_start_action) == "seek" ? 120000U : 30000U;
+            if (millis() - id(lichess_start_started_at) >= limit) {
+              id(lichess_cancel_start).execute("Lichess request timed out");
+            }
           }
           if (id(lichess_game_running) && id(mqtt_client)->is_connected()) {
             const uint32_t now = millis();
@@ -926,9 +973,32 @@ graphical_display_menu:
                         std::string("{\"n_lines\": 2, \"line_0\": \"WARNING\", \"line_1\": \"") +
                             warning + "\"}", "both", 2000);
                   } else {
+                    if (!id(lichess_start_action).empty()) return;
+                    if (!id(lichess_adapter_ready) || !id(mqtt_client)->is_connected()) {
+                      id(oled_show_page_temporary_message).execute(
+                          "{\"n_lines\": 1, \"line_0\": \"Lichess unavailable\"}", "both", 2000);
+                      return;
+                    }
+                    id(lichess_begin_start).execute("accept", id(lichess_challenge_id), id(lichess_challenger), false);
                     id(perform_lichess_api_call).execute(
-                        "api_call", "{\"type\": \"acceptChallenge\", \"id\": \"" + id(lichess_challenge_id) + "\"}", "");
+                        "api_call", "{\"type\": \"acceptChallenge\", \"id\": \"" + id(lichess_challenge_id) + "\"}",
+                        id(userdefined_request_id));
                   }
+        - type: command
+          text: 'Cancel game search'
+          on_value:
+            then:
+              - lambda: |-
+                  if (id(lichess_start_action) == "seek")
+                    id(lichess_cancel_start).execute("Search canceled");
+        - type: command
+          text: 'Resume online game'
+          on_value:
+            then:
+              - lambda: |-
+                  if (id(game_running) || id(game_paused) || id(lichess_game_running) ||
+                      !id(lichess_adapter_ready) || id(lichess_game_offer).empty()) return;
+                  id(lichess_handle_response).execute(id(lichess_game_offer), true);
         - type: command
           text: 'Preset: Wait Daily Arena'
           on_value:
@@ -1023,7 +1093,7 @@ graphical_display_menu:
           on_value:
             then:
               - lambda: |-
-                  // force changed state, to be able to call the same request
+                  if (!id(lichess_game_running) || !id(lichess_game_otb)) return;
                   id(perform_lichess_api_call).execute("api_call", "{\"type\": \"resignOpponent\"}", "");
                   id(oled_show_page_clock).execute();
               - display_menu.hide:  my_menu
@@ -1032,7 +1102,7 @@ graphical_display_menu:
           on_value:
             then:
               - lambda: |-
-                  // force changed state, to be able to call the same request
+                  if (!id(lichess_game_running) || !id(lichess_game_otb)) return;
                   id(perform_lichess_api_call).execute("api_call", "{\"type\": \"draw\", \"parameter\": true}", "");
                   id(perform_lichess_api_call).execute("api_call", "{\"type\": \"drawOpponent\", \"parameter\": true}", "");
                   id(oled_show_page_clock).execute();
@@ -1140,7 +1210,16 @@ graphical_display_menu:
       text: 'Claim repetition draw'
       on_value:
         then:
-          - script.execute: claim_repetition_draw
+          - script.execute:
+              id: claim_repetition_draw
+              fifty_moves: false
+    - type: command
+      text: 'Claim 50-move draw'
+      on_value:
+        then:
+          - script.execute:
+              id: claim_repetition_draw
+              fifty_moves: true
     - type: command
       text: 'Reset game'
       on_value:
@@ -1307,6 +1386,11 @@ button:
 # Binary sensors (e.g., hall sensors, buttons)
 # -----------------------------------------------------------------------------
 binary_sensor:
+  - platform: template
+    name: "Hall scan valid"
+    entity_category: diagnostic
+    lambda: 'return id(hall_scan_valid);'
+
   - platform: gpio
     name: "White finished"
     id: button_white_finished
@@ -1357,7 +1441,10 @@ binary_sensor:
                 id(clock_updated_at) = millis();
               }
               id(led_update_color_to_move).execute();
-              id(oled_show_page_clock).execute();
+              if (id(lichess_game_running) && !id(current_move_uci_lichess).empty())
+                id(lichess_show_next_move).execute(true);
+              else
+                id(oled_show_page_clock).execute();
             } else {
               id(oled_show_page_message).execute();
             }
@@ -1435,6 +1522,7 @@ select:
     id: chess_time_control
     optimistic: true
     options:
+      - "Bullet (2+1)"
       - "Blitz (3+0)"
       - "Blitz (3+2)"
       - "Blitz (5+0)"
@@ -1451,7 +1539,10 @@ select:
       then:
         - lambda: |-
             if (!id(game_running) && !id(game_paused) && !id(game_finished) && !chessboard_logic::has_played_moves(chessboard_logic::game_position().committed)) {
-              if (x == "Blitz (3+0)") {
+              if (x == "Bullet (2+1)") {
+                id(time_control_duration) = 120;
+                id(time_control_increment) = 1;
+              } else if (x == "Blitz (3+0)") {
                 // Set time control to Blitz (3+0)
                 id(time_control_duration) = 180;
                 id(time_control_increment) = 0;
@@ -1504,8 +1595,12 @@ select:
               id(timer_white).update();
 
             } else {
-              // select previos selected option
+              // Restore the active option. Publishing the same index terminates the callback.
+              const std::string option = id(active_time_control);
+              if (!option.empty() && x != option) id(chess_time_control).publish_state(option);
+              return;
             }
+            id(active_time_control) = x;
 
             // overwrite display message, if we are in init state
             id(display_message_white) = "{\"n_lines\": 2, \"line_0\": \"White player\", \"line_1\": \"" + x + "\"}";
@@ -2226,6 +2321,10 @@ script:
           tic = millis();
           // transform voltage to position flags (-1, 0, 1)
           id(update_raw_position_current).execute();
+          if (!id(hall_scan_valid)) {
+            id(move_to_store_flag) = false;
+            return;
+          }
           const auto &observed = id(raw_position_current);
           const auto &game = chessboard_logic::game_position();
           if (id(lichess_restore_before_retry)) {
@@ -2237,14 +2336,18 @@ script:
           }
           if (chessboard_logic::matches_board(game.committed, observed)) {
             id(move_to_store_flag) = false;
+            id(reset_scan_count) = 0;
             id(clear_staged_move).execute();
             id(led_update_color_to_move).execute();
           } else {
             const auto &preview = game.preview;
             if (!preview || !chessboard_logic::matches_board(preview->position, observed)) {
-              // The fresh scan invalidates any confirmation for the previous candidate.
+              // A press without a preview may confirm its first scan. An existing
+              // preview must still match exactly, even if the new scan is also legal.
+              const bool early_press = !preview && id(move_to_store_flag);
               id(move_to_store_flag) = false;
               id(move_validator).execute();
+              if (early_press && game.preview && !id(game_finished)) id(move_to_store_flag) = true;
               id(led_update_valid_move).execute();
             }
             id(store_move).execute();
@@ -2263,7 +2366,7 @@ script:
           const auto &game = chessboard_logic::game_position();
           if (id(game_running)) {
             if (white == chessboard_logic::white_to_move(game.committed) &&
-                game.preview && !id(move_to_store_flag)) {
+                !id(move_to_store_flag)) {
               id(clock_button_at) = millis();
               id(move_to_store_flag) = true;
             }
@@ -2271,6 +2374,7 @@ script:
           }
           if (id(game_paused) || id(game_finished) || id(lichess_game_running) ||
               chessboard_logic::has_played_moves(game.committed) ||
+              !id(hall_scan_valid) ||
               !chessboard_logic::matches_board(chessboard_logic::starting_position(), id(raw_position_current))) return;
 
           id(game_running) = true;
@@ -2278,6 +2382,11 @@ script:
           id(record_game_start).execute();
           id(led_update_color_to_move).execute();
           id(oled_show_page_clock).execute();
+      - if:
+          condition:
+            lambda: 'return id(move_to_store_flag) && !chessboard_logic::game_position().preview;'
+          then:
+            - script.execute: main_loop
 
   # Script: update_chess_board — helper routine used by the main state machine / UI
   - id: update_chess_board
@@ -2345,18 +2454,27 @@ script:
           if (!id(game_running) && !id(lichess_game_running)) return;
           const bool online = id(lichess_game_running);
           if (online && (!id(lichess_snapshot_ready) || id(lichess_server_moves).size() < 2)) return;
-          const bool white_clock = online ? id(lichess_server_moves).size() % 2 == 0 : chessboard_logic::white_to_move(chessboard_logic::game_position().committed);
+          const auto &position = chessboard_logic::game_position().committed;
+          const bool white_clock = online ? id(lichess_server_moves).size() % 2 == 0
+                                          : chessboard_logic::white_to_move(position);
           auto &remaining = white_clock ? id(clock_white_ms) : id(clock_black_ms);
           // While checking a local confirmation, count up to the button press. If the
           // scan rejects the move, the next update charges the mover for the full interval.
           const uint32_t now = !online && id(move_to_store_flag) ? id(clock_button_at) : millis();
           chessboard_logic::debit_clock(now, id(clock_updated_at), remaining);
           if (!online && remaining == 0) {
-            id(inform_game_over).execute(white_clock ? "0-1" : "1-0", "Won by time");
+            const int opponent = white_clock ? chess_validator::COLOR_BLACK : chess_validator::COLOR_WHITE;
+            // A flag fall is a draw if the opponent cannot mate from the confirmed position.
+            if (chess_validator::cannot_mate_in_forced_line(position, opponent)) {
+              id(inform_game_over).execute("1/2-1/2", "Time expired with insufficient mating material");
+            } else {
+              id(inform_game_over).execute(white_clock ? "0-1" : "1-0", "Won by time");
+            }
           }
 
   # Script: send_telegram_message — helper routine used by the main state machine / UI
   - id: send_telegram_message
+    mode: single
     then:
       - script.execute: create_full_pgn
       - script.wait: create_full_pgn
@@ -2364,11 +2482,18 @@ script:
           condition:
             - lambda: 'return chessboard_logic::has_played_moves(chessboard_logic::game_position().committed);'
           then:
+            - lambda: 'id(pgn_deliveries) = 0;'
             - script.execute: telegram_pgn_chessboard_a
             - script.wait: telegram_pgn_chessboard_a
             - script.execute: telegram_pgn_chessboard_b
             - script.wait: telegram_pgn_chessboard_b
-            - script.execute: beep_short
+            - lambda: |-
+                if (id(pgn_deliveries) == 2) {
+                  id(beep_short).execute();
+                } else {
+                  id(oled_show_page_temporary_message).execute(
+                      "{\"n_lines\": 1, \"line_0\": \"PGN delivery failed\"}", "both", 2000);
+                }
 
   # Script: telegram_pgn_chessboard_a — helper routine used by the main state machine / UI
   - id: telegram_pgn_chessboard_a
@@ -2381,6 +2506,11 @@ script:
             chat_id: !secret telegram_cheesboard_chat_id_a
             text: !lambda |-
                 return id(full_pgn);
+          on_response:
+            then:
+              - lambda: |-
+                  if (response->status_code >= 200 && response->status_code < 300)
+                    ++id(pgn_deliveries);
 
   # Script: telegram_pgn_chessboard_b — helper routine used by the main state machine / UI
   - id: telegram_pgn_chessboard_b
@@ -2393,6 +2523,11 @@ script:
             chat_id: !secret telegram_cheesboard_chat_id_b
             text: !lambda |-
                 return id(full_pgn);
+          on_response:
+            then:
+              - lambda: |-
+                  if (response->status_code >= 200 && response->status_code < 300)
+                    ++id(pgn_deliveries);
 
   # Script: record_game_start — capture one epoch timestamp for local and UTC PGN tags
   - id: record_game_start
@@ -2442,7 +2577,7 @@ script:
   - id: initial_position_state_update
     then:
       - lambda: |-
-          if (id(game_paused)) return;
+          if (id(game_paused) || !id(hall_scan_valid)) return;
           int initial_position_previous = id(initial_position_state);
           // 0 - non, 1 - black, 2 - white, 3 - both set
           int initial_position_current = 0b11; // 3
@@ -2522,6 +2657,7 @@ script:
       - delay: 2s
       - lambda: |-
           if (!id(game_running) && !id(game_paused) && !id(lichess_game_running) &&
+              id(lichess_start_action).empty() && id(hall_scan_valid) &&
               chessboard_logic::matches_board(chessboard_logic::starting_position(), id(raw_position_current))) {
             id(reset_current_game_values).execute();
             id(reset_display_message).execute();
@@ -2532,6 +2668,9 @@ script:
   - id: reset_current_game_values
     then:
       - lambda: |-
+          if (!id(lichess_start_action).empty()) id(lichess_cancel_start).execute("Game reset");
+          id(lichess_game_otb) = false;
+          id(reset_scan_count) = 0;
           id(led_all_turn_off).execute();
           id(reset_board_position).execute();
           id(reset_pgn_values).execute();
@@ -2815,18 +2954,40 @@ script:
           if (online) id(lichess_show_next_move).execute(false);
 
   - id: claim_repetition_draw
+    parameters:
+      fifty_moves: bool
     then:
       - lambda: |-
-          // A claim applies to the current committed position, including while paused.
           if (id(lichess_game_running) || id(game_finished) ||
               (!id(game_running) && !id(game_paused))) return;
+          const auto &game = chessboard_logic::game_position();
           const auto &history = id(fen_position_history);
-          if (!history.empty() && std::count(history.begin(), history.end(), history.back()) >= 3) {
+          const auto qualifies = [&](const chess_validator::TableState &position, bool proposed) {
+            if (fifty_moves) return position.half_move_clock >= 100;
+            const auto key = chessboard_logic::repetition_key(position);
+            return std::count(history.begin(), history.end(), key) >= (proposed ? 2 : 3);
+          };
+          bool valid = qualifies(game.committed, false);
+          if (!valid) {
+            id(update_all_hall_sensors).execute();
+            id(update_raw_position_current).execute();
+            if (id(hall_scan_valid)) {
+              const auto &observed = id(raw_position_current);
+              const auto changes = chessboard_logic::compare_board(game.committed, observed);
+              auto reason = chess_validator::VALID;
+              const char promotion = std::tolower(id(default_pawn_promotion_to).front());
+              const auto move = chessboard_logic::prepare_board_move(
+                  game.committed, observed, changes, promotion, {}, true, reason);
+              valid = move && move->result[0] == '\0' && qualifies(move->position, true);
+            }
+          }
+          if (valid) {
             id(settle_clock).execute();
-            id(inform_game_over).execute("1/2-1/2", "Draw by repetition");
+            if (!id(game_finished)) id(inform_game_over).execute(
+                "1/2-1/2", fifty_moves ? "Draw by 50-move rule" : "Draw by repetition");
           } else {
             id(oled_show_page_temporary_message).execute(
-                "{\"n_lines\": 1, \"line_0\": \"No repetition draw\"}", "both", 1500);
+                "{\"n_lines\": 1, \"line_0\": \"Draw claim unavailable\"}", "both", 1500);
           }
 
   # Restore the committed board and PGN display if local play was showing a preview.
@@ -2853,7 +3014,7 @@ script:
           // A remote opponent's move comes from the server list. With both players at
           // the board, their clock buttons can also submit moves on their own turns.
           const std::string_view expected = online ? id(current_move_uci_lichess) : std::string_view{};
-          if (online && expected.empty() && !id(lichess_opponent_at_board) &&
+          if (online && expected.empty() && !id(lichess_game_otb) &&
               white != id(lichess_is_my_color_white)) return;
 
           auto &preview = game.preview;
@@ -2889,7 +3050,16 @@ script:
               id(update_chess_board).execute();
               id(last_move_pgn_sensor).update();
             }
-            if (changes.looks_like_reset()) id(inform_game_over).execute("*", "Board reset");
+            // A single large change can be caused by pieces being adjusted or a noisy scan.
+            if (changes.looks_like_reset()) {
+              if (observed != id(reset_scan_candidate)) {
+                id(reset_scan_candidate) = observed;
+                id(reset_scan_count) = 0;
+              }
+              if (++id(reset_scan_count) >= 3) id(inform_game_over).execute("*", "Board reset");
+            } else {
+              id(reset_scan_count) = 0;
+            }
           }
 
   # Script: clear_display_messages — helper routine used by the main state machine / UI
@@ -2912,6 +3082,7 @@ script:
     mode: queued
     then:
       - lambda: |-
+          if (!id(hall_scan_valid)) return;
           int empty_fields = 0;
           float sum_voltage_drift = 0.0f;
           float max_voltage_non_occupied = 0.0f;
@@ -2970,6 +3141,22 @@ script:
             adc_values[channel * 4 + 1] = id(current_hall_sensor_2).state;
             adc_values[channel * 4 + 2] = id(current_hall_sensor_3).state;
             adc_values[channel * 4 + 3] = id(current_hall_sensor_4).state;
+          }
+
+          // Reject missing samples atomically. One saturated low channel can also
+          // occur with a strongly magnetized piece, so reject an entire low ADC bank.
+          id(hall_scan_valid) = std::all_of(adc_values.begin(), adc_values.end(),
+              [](float value) { return std::isfinite(value); });
+          for (int input = 0; id(hall_scan_valid) && input < 4; ++input) {
+            bool all_low = true;
+            for (int channel = 0; channel < 16; ++channel) {
+              all_low = all_low && adc_values[channel * 4 + input] < 0.05f;
+            }
+            id(hall_scan_valid) = !all_low;
+          }
+          if (!id(hall_scan_valid)) {
+            id(reset_scan_count) = 0;
+            return;
           }
 
           // Convert hardware channel order to board order and remove both calibration offsets.
@@ -3112,6 +3299,14 @@ script:
   - id: lichess_arena_join_new_tournament
     then:
       - lambda: |-
+          if (!id(lichess_start_action).empty() ||
+              id(game_running) || id(game_paused) || id(lichess_game_running)) return;
+          if (!id(lichess_adapter_ready) || !id(mqtt_client)->is_connected()) {
+            id(oled_show_page_temporary_message).execute(
+                "{\"n_lines\": 1, \"line_0\": \"Lichess unavailable\"}", "both", 2000);
+            return;
+          }
+
           // sync timer with tournament timer
           auto call = id(chess_time_control).make_call();
           call.set_option(id(lichess_tournament_speed).current_option());
@@ -3132,8 +3327,8 @@ script:
             id(display_message_black) = "{\"n_lines\": 2, \"line_0\": \"joining arena ...\", \"line_1\": \"" + root["tournamentName"].as<std::string>() + "\"}";
             id(display_message_white) = "{\"n_lines\": 2, \"line_0\": \"joining arena ...\", \"line_1\": \"" + root["tournamentName"].as<std::string>() + "\"}";
             id(oled_show_page_message).execute();
-            // try to join the tournament
-            id(perform_lichess_api_call).execute("api_call", id(lichess_tournament_json), "");
+            id(lichess_begin_start).execute("arena", "", "", false);
+            id(perform_lichess_api_call).execute("api_call", id(lichess_tournament_json), id(userdefined_request_id));
           }
 
   # Script: lichess_tournament_json_update — helper routine used by the main state machine / UI
@@ -3202,7 +3397,7 @@ script:
           if (!chessboard_logic::game_position().preview) return;
           const auto &move = chessboard_logic::game_position().preview->uci;
           const auto &game_id = id(lichess_game_id).state;
-          if ((!my_turn && !id(lichess_opponent_at_board)) ||
+          if ((!my_turn && !id(lichess_game_otb)) ||
               !chessboard_logic::is_uci_move(move) || game_id.length() != 8) return;
           if (!id(mqtt_client)->is_connected()) {
             id(lichess_snapshot_ready) = false;
@@ -3316,11 +3511,11 @@ script:
           const auto san = chessboard_logic::move_san(position, next);
           // The single-line message uses the larger font on either OLED.
           const std::string message = "{\"n_lines\": 1, \"line_0\": \"" + (san.empty() ? next : san) + "\"}";
-          if (id(lichess_is_my_color_white) || id(lichess_opponent_at_board)) {
+          if (id(lichess_is_my_color_white) || id(lichess_game_otb)) {
             id(display_message_white) = message;
             id(oled_white_acitve_page) = 2;
           }
-          if (!id(lichess_is_my_color_white) || id(lichess_opponent_at_board)) {
+          if (!id(lichess_is_my_color_white) || id(lichess_game_otb)) {
             id(display_message_black) = message;
             id(oled_black_acitve_page) = 2;
           }
@@ -3336,8 +3531,12 @@ script:
     then:
       - lambda: |-
           if (!id(lichess_game_running) || game_id != id(lichess_game_id).state) return;
+          if (auto server_pgn = chessboard_logic::online_pgn(id(lichess_server_moves));
+              server_pgn && !server_pgn->empty()) id(pgn_history) = std::move(*server_pgn);
           id(inform_game_over).execute(result, reason);
           id(lichess_game_running) = false;
+          id(lichess_game_otb) = false;
+          id(lichess_refresh_token_selection) = true;
           id(lichess_reset_sync).execute();
           id(lichess_game_id).publish_state("idle");
           id(lichess_arena_withdraw_by_id).execute();
@@ -3348,9 +3547,14 @@ script:
       game_id: string
       result: string
       reason: string
+      last_move: string
     then:
-      # Prefer the board stream, which can still confirm the final pending move.
+      # Give the board stream time to include the final move in the export.
       - delay: 2s
+      - lambda: |-
+          if (id(lichess_game_running) && game_id == id(lichess_game_id).state)
+            id(lichess_sync_game).execute(true);
+      - delay: 3s
       - script.execute:
           id: lichess_finish_game
           game_id: !lambda return game_id;
@@ -3387,6 +3591,11 @@ script:
           id(lichess_snapshot_ready) = status != "created";
           const bool terminal = status != "started" && status != "created";
           const bool full = state["type"].as<std::string>() == "gameFull";
+          if (full && !chessboard_logic::supported_online_position(
+                  state["variant"].as<std::string>(), state["initialFen"].as<std::string>())) {
+            id(lichess_finish_game).execute(game_id, "*", "Unsupported online position");
+            return;
+          }
 
           id(settle_clock).execute();
           if (state["wtime_ms"].is<uint32_t>()) id(clock_white_ms) = state["wtime_ms"].as<uint32_t>();
@@ -3508,6 +3717,9 @@ script:
 
           const int selected_account = static_cast<int>(*account_index);
           if (id(lichess_account_index) != -1 && id(lichess_account_index) != selected_account) {
+            id(lichess_adapter_ready) = false;
+            id(lichess_game_offer).clear();
+            if (!id(lichess_start_action).empty()) id(lichess_cancel_start).execute("Account changed");
             if (id(lichess_game_running)) {
               id(lichess_finish_game).execute(id(lichess_game_id).state, "*", "Account changed");
             } else {
@@ -3516,9 +3728,13 @@ script:
           }
           id(lichess_account_index) = selected_account;
 
-          // encrypt token
-          id(encrypt_message).execute(id(chessboard_token_opponent));
-          id(chessboard_token_opponent) = id(encrypted_message);
+          // Keep the opponent session stable while an over-the-board game uses it.
+          if (id(lichess_game_running) && id(lichess_game_otb))
+            id(chessboard_token_opponent) = previous_token_opponent;
+          else {
+            id(encrypt_message).execute(id(chessboard_token_opponent));
+            id(chessboard_token_opponent) = id(encrypted_message);
+          }
 
           if (id(mqtt_client)->is_connected()) {
             // update main token if changed
@@ -3531,6 +3747,43 @@ script:
             }
           }
 
+  - id: lichess_begin_start
+    parameters:
+      action: string
+      resource: string
+      opponent: string
+      otb: bool
+    then:
+      - lambda: |-
+          id(lichess_start_action) = action;
+          id(lichess_start_resource) = resource;
+          id(lichess_start_opponent) = opponent;
+          id(lichess_start_otb) = otb;
+          id(lichess_start_started_at) = millis();
+          id(create_request_id).execute(true);
+
+  - id: lichess_cancel_start
+    parameters:
+      message: string
+    then:
+      - lambda: |-
+          if (id(lichess_start_action).empty()) return;
+          if (id(lichess_start_action) == "seek") {
+            id(perform_lichess_api_call).execute("api_call", "{\"type\": \"cancelSeek\"}", "");
+          }
+          id(lichess_start_action).clear();
+          id(lichess_start_resource).clear();
+          id(userdefined_request_id).clear();
+          id(lichess_challenge_id).clear();
+          id(lichess_challenge_outgoing) = false;
+          JsonDocument display;
+          display["n_lines"] = 1;
+          display["line_0"] = message;
+          id(display_message_white).clear();
+          serializeJson(display, id(display_message_white));
+          id(display_message_black) = id(display_message_white);
+          id(oled_show_page_message).execute();
+
   # Script: lichess_create_new_game — helper routine used by the main state machine / UI
   - id: lichess_create_new_game
     mode: single
@@ -3540,8 +3793,11 @@ script:
           id(update_raw_position_current).execute();
           id(initial_position_state_update).execute();
           // not during the gave
-          if (chessboard_logic::matches_board(chessboard_logic::starting_position(), id(raw_position_current)) && !id(lichess_game_running) &&
-              id(mqtt_client)->is_connected()) {
+          if (id(game_running) || id(game_paused) || id(lichess_game_running) ||
+              !id(lichess_start_action).empty()) return;
+          if (id(hall_scan_valid) &&
+              chessboard_logic::matches_board(chessboard_logic::starting_position(), id(raw_position_current)) &&
+              id(lichess_adapter_ready) && id(mqtt_client)->is_connected()) {
             id(settle_clock).execute();
             id(game_running) = false;
             id(game_paused) = false;
@@ -3582,15 +3838,16 @@ script:
             id(display_message_white) = std::string("{\"n_lines\": 2, \"line_0\": \"Waiting for lichess response\", \"line_1\": \"") + id(chess_time_control).current_option() + std::string("\"}");
             id(oled_show_page_message).execute();
 
-            // we want to have a track of the request-id of the game to be created
-            id(create_request_id).execute(true);
+            const auto &opponent = id(lichess_opponent).current_option();
+            id(lichess_begin_start).execute(opponent == "random" ? "seek" : "create", "", opponent,
+                opponent != "random" && id(lichess_opponent_at_board_select).current_option() == "yes");
 
             // force changed state, to be able to call the same request
             id(perform_lichess_api_call).execute("api_call", json_string, id(userdefined_request_id));
 
           } else {
               id(beep_long).execute();
-              if (id(mqtt_client)->is_connected()) {
+              if (id(lichess_adapter_ready) && id(mqtt_client)->is_connected()) {
                 id(oled_show_page_temporary_message).execute("{\"n_lines\": 2, \"line_0\": \"WARNING\", \"line_1\": \"Set initial position\"}", "both", 2000);
               } else {
                 id(oled_show_page_temporary_message).execute("{\"n_lines\": 2, \"line_0\": \"WARNING\", \"line_1\": \"No lichess-api connection\"}", "both", 2000);
@@ -3611,7 +3868,7 @@ script:
                 id(lichess_queue).erase(id(lichess_queue).begin());
 
                 // call your actual handler (make it take a string arg)
-                id(lichess_handle_response).execute(msg);
+                id(lichess_handle_response).execute(msg, false);
 
             # optional: tiny yield so Wi-Fi / MQTT stack stays happy
             - delay: 1ms
@@ -3623,6 +3880,7 @@ script:
   - id: lichess_handle_response
     parameters:
       json_str: string
+      manual_resume: bool
     mode: queued
     max_runs: 10
     then:
@@ -3648,12 +3906,14 @@ script:
 
             // ############# main Token changed ########
             // #######################################
-            if (root["type"].as<std::string>() == "mainTokenChanged"){
+            if (root["type"] == "mainTokenChanged") {
+                id(lichess_adapter_ready) = root["status"] == "success";
                 // get user information
                 id(perform_lichess_api_call).execute("api_call", "{\"type\": \"getAccountInfoMain\"}", "");
             }
 
             if (root["type"] == "adapterReady") {
+              id(lichess_adapter_ready) = false;
               id(update_lichess_token).execute(true);
               id(lichess_sync_game).execute(true);
             }
@@ -3673,18 +3933,20 @@ script:
             if (root["type"] == "createdGameId") {
               if (id(userdefined_request_id).empty() ||
                   root["request_id"].as<std::string>() != id(userdefined_request_id)) return;
-              id(userdefined_request_id).clear();
               std::string message;
               const std::string resource_id = root["id"].as<std::string>();
               if (root["status"] != "success") {
-                message = "{\"n_lines\": 1, \"line_0\": \"Game request failed\"}";
+                id(lichess_cancel_start).execute("Game request failed");
+                return;
               } else if (root["kind"] == "challenge" && resource_id.length() == 8) {
+                id(lichess_start_resource) = resource_id;
                 id(lichess_challenge_id) = resource_id;
                 id(lichess_challenge_outgoing) = true;
                 message = "{\"n_lines\": 2, \"line_0\": \"Challenge sent\", \"line_1\": \"Waiting for opponent\"}";
               } else if (resource_id == "seek") {
                 message = "{\"n_lines\": 1, \"line_0\": \"Waiting for seek\"}";
               } else {
+                id(lichess_start_resource) = resource_id;
                 message = "{\"n_lines\": 1, \"line_0\": \"Waiting for game start\"}";
               }
               id(display_message_white) = message;
@@ -3692,15 +3954,19 @@ script:
               id(oled_show_page_message).execute();
             }
 
-            if (root["type"] == "acceptChallenge" && !id(lichess_challenge_id).empty() &&
-                root["id"].as<std::string>() == id(lichess_challenge_id)) {
+            if (root["type"] == "seekFailed" && id(lichess_start_action) == "seek" &&
+                root["request_id"].as<std::string>() == id(userdefined_request_id)) {
+              id(lichess_cancel_start).execute("Game search failed");
+            }
+
+            if (root["type"] == "acceptChallenge" && id(lichess_start_action) == "accept" &&
+                root["request_id"].as<std::string>() == id(userdefined_request_id)) {
               if (root["status"] == "success") {
                 id(lichess_challenge_id).clear();
                 id(oled_show_page_temporary_message).execute(
                     "{\"n_lines\": 1, \"line_0\": \"Challenge accepted\"}", "both", 1500);
               } else {
-                id(oled_show_page_temporary_message).execute(
-                    "{\"n_lines\": 1, \"line_0\": \"Accept failed\"}", "both", 1500);
+                id(lichess_cancel_start).execute("Accept failed");
               }
             }
 
@@ -3708,8 +3974,49 @@ script:
             // #######################################
             if (root["type"] == "gameStart") {
               const std::string game_id = root["gameId"].as<std::string>();
-              if (game_id.length() != 8 || root["speed"] == "correspondence" || id(lichess_game_running)) return;
+              const auto color = root["color"].as<std::string>();
+              if (game_id.length() != 8 || root["speed"] == "correspondence" || id(lichess_game_running) ||
+                  (color != "white" && color != "black")) return;
 
+              const auto variant = root["variant"].as<std::string>();
+              const auto fen = root["initialFen"].as<std::string>();
+              if (!chessboard_logic::supported_online_position(variant, fen)) {
+                if (!id(game_running) && !id(game_paused) &&
+                    (manual_resume || game_id == id(lichess_start_resource))) {
+                  id(lichess_cancel_start).execute("Unsupported online position");
+                }
+                return;
+              }
+
+              const auto &action = id(lichess_start_action);
+              const auto &resource = id(lichess_start_resource);
+              const auto tournament = root["tournamentId"].as<std::string>();
+              const std::string opponent_id = root["opponentId"].as<std::string>();
+              const bool expected_opponent = !opponent_id.empty() &&
+                  chessboard_logic::same_player(opponent_id, id(lichess_start_opponent));
+              const bool expected = (action == "seek" && (root["source"] == "lobby" || root["source"] == "pool")) ||
+                  (action == "create" && (game_id == resource || expected_opponent || root["source"] == "ai")) ||
+                  (action == "accept" && (game_id == resource || expected_opponent)) ||
+                  (id(lichess_tournament_id).state.length() == 8 &&
+                   (tournament == id(lichess_tournament_id).state ||
+                    (tournament.empty() && root["source"] == "arena")));
+              if (id(game_running) || id(game_paused) ||
+                  (!expected && !manual_resume)) {
+                // Leave local play alone. The menu can explicitly resume this online game.
+                const bool new_offer = id(lichess_game_offer) != json_str;
+                id(lichess_game_offer) = json_str;
+                if (new_offer && !id(game_running) && !id(game_paused)) {
+                  id(oled_show_page_temporary_message).execute(
+                      display_lines("Online game available", "Resume in menu"), "both", 2500);
+                }
+                return;
+              }
+
+              id(lichess_game_offer).clear();
+              id(lichess_game_otb) = expected && expected_opponent && id(lichess_start_otb) &&
+                  chessboard_logic::same_player(opponent_id, id(lichess_opponent).current_option().c_str());
+              id(lichess_start_action).clear();
+              id(lichess_start_resource).clear();
               id(game_paused) = false;
               id(game_finished) = false;
               id(lichess_game_running) = true;
@@ -3768,13 +4075,20 @@ script:
 
             }
 
+            if (root["type"] == "gameFinish" && !id(lichess_game_offer).empty()) {
+              JsonDocument offer;
+              if (!deserializeJson(offer, id(lichess_game_offer)) &&
+                  offer["gameId"].as<std::string>() == root["gameId"].as<std::string>())
+                id(lichess_game_offer).clear();
+            }
+
             if (root["type"] == "gameFinish" && id(lichess_game_running)) {
               const std::string game_id = root["gameId"].as<std::string>();
               if (game_id != id(lichess_game_id).state) return;
               const std::string status = root["status"].as<std::string>();
               const std::string result = chessboard_logic::lichess_result(root["win"].as<std::string>(), status);
               const std::string reason = chessboard_logic::lichess_time_result(result, status);
-              id(lichess_finish_from_event).execute(game_id, result, reason);
+              id(lichess_finish_from_event).execute(game_id, result, reason, root["lastMove"].as<std::string>());
             }
 
             // ############# new challenge #############
@@ -3792,14 +4106,34 @@ script:
                 id(oled_show_page_message).execute();
                 id(beep_long).execute();
                 id(lichess_challenge_id) = root["gameId"].as<std::string>();
+                id(lichess_challenger) = root["opponentId"].as<std::string>();
                 id(lichess_challenge_outgoing) = false;
             }
 
-            // ############# challenge declined #############
+            if ((root["type"] == "challengeDeclined" || root["type"] == "challengeCanceled") &&
+                !id(lichess_challenge_id).empty() &&
+                root["id"].as<std::string>() == id(lichess_challenge_id)) {
+              const std::string message = root["type"] == "challengeDeclined" ? "Challenge declined" : "Challenge canceled";
+              if (!id(lichess_start_action).empty()) {
+                id(lichess_cancel_start).execute(message);
+              } else {
+                id(lichess_challenge_id).clear();
+                id(lichess_challenge_outgoing) = false;
+                id(display_message_white) = display_lines(message, "");
+                id(display_message_black) = id(display_message_white);
+                id(oled_show_page_message).execute();
+              }
+            }
             // A name lookup may fail before an arena ID exists. Rejoin replies
             // are relevant only while they refer to the selected arena.
             const bool arena_by_name = root["type"] == "tournamentJoinedByName";
             if (arena_by_name || root["type"] == "tournamentJoinedById") {
+              if (arena_by_name) {
+                if (id(lichess_start_action) != "arena" ||
+                    root["request_id"].as<std::string>() != id(userdefined_request_id)) return;
+                id(lichess_start_action).clear();
+                id(userdefined_request_id).clear();
+              }
               const auto arena_id = root["id"].as<std::string>();
               if (arena_by_name || arena_id == id(lichess_tournament_id).state) {
                 if (root["status"] != "success" || arena_id.size() != 8) {
@@ -3868,7 +4202,7 @@ script:
             - display_menu.show_main:   my_menu
             - display_menu.hide:  my_menu
       - lambda: |-
-            if (!id(lichess_game_running) || id(lichess_opponent_at_board) || !id(game_running)) {
+            if (!id(lichess_game_running) || id(lichess_game_otb) || !id(game_running)) {
               id(oled_white_acitve_page) = 1;
               id(oled_black_acitve_page) = 1;
             } else { // at lichess game with online opponent, we dont want to show clock
@@ -3929,7 +4263,7 @@ script:
     then:
       - lambda: |-
           if (color == "otb" && id(lichess_game_running)) {
-            color = id(lichess_opponent_at_board) ? "both" : (id(lichess_is_my_color_white) ? "white" : "black");
+            color = id(lichess_game_otb) ? "both" : (id(lichess_is_my_color_white) ? "white" : "black");
           }
           id(oled_temporary_white) = color == "white" || color == "both" ? message : "";
           id(oled_temporary_black) = color == "black" || color == "both" ? message : "";

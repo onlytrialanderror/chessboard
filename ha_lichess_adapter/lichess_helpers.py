@@ -188,6 +188,8 @@ def reduce_response_board(gid, event):
                 reduced[color + "clk"] = f"{round(clock / 1000)}+{round(increment / 1000)}"
 
         if event_type == "gameFull":
+            reduced["variant"] = (event.get("variant") or {}).get("key", "")
+            reduced["initialFen"] = event.get("initialFen", "")
             for color in ("white", "black"):
                 player = event.get(color, {})
                 reduced[color[0] + "id"] = f"{player.get('name', color)}: {player.get('rating', 0)}"
@@ -209,22 +211,21 @@ def reduce_response_event(dat):
     reduced_data = dat
 
     if dat.get("type") == "gameStart":
-        reduced_data = None # we want to skip already running games
-        if dat.get("game", {}).get("lastMove", "") == "":
-            reduced_data = {
-                "type": dat.get("type", ""),
-                "gameId": dat.get("game", {}).get("gameId", ""),
-                "color": dat.get("game", {}).get("color", ""),
-                "isMyTurn": dat.get("game", {}).get("isMyTurn", False),
-                "lastMove": dat.get("game", {}).get("lastMove", ""),
-                "opponent": "{}: {}".format(
-                    dat.get("game", {}).get("opponent", {}).get("username", "player"),
-                    dat.get("game", {}).get("opponent", {}).get("rating", 0),
-                ),
-                "rated": dat.get("game", {}).get("rated", False),
-                "speed": dat.get("game", {}).get("speed", ""),
-                "secondsLeft": dat.get("game", {}).get("secondsLeft", 0),
-            }
+        game = dat.get("game", {})
+        opponent = game.get("opponent", {})
+        reduced_data = {
+            "type": "gameStart",
+            "gameId": game.get("gameId") or game.get("id", ""),
+            "color": game.get("color", ""),
+            "lastMove": game.get("lastMove", ""),
+            "opponent": "{}: {}".format(opponent.get("username", "player"), opponent.get("rating", 0)),
+            "opponentId": opponent.get("id") or opponent.get("username") or "",
+            "variant": (game.get("variant") or {}).get("key", ""),
+            "initialFen": game.get("initialFen", ""),
+            "source": game.get("source", ""),
+            "tournamentId": game.get("tournamentId", ""),
+            "speed": game.get("speed", ""),
+        }
     elif dat.get("type") == "gameFinish":
             reduced_data = {
                 "type": dat.get("type", ""),
@@ -253,6 +254,7 @@ def reduce_response_event(dat):
                     challenge.get("challenger", {}).get("name", ""),
                     challenge.get("challenger", {}).get("rating", ""),
                 ),
+                "opponentId": challenge.get("challenger", {}).get("id", ""),
                 "rated": challenge.get("rated", True),
                 "time_control": challenge.get("timeControl", {}).get("show", ""),
                 "color": challenge.get("color", "")
@@ -303,7 +305,7 @@ def abortRunningGames(lichess_client, self_log=default_log):
             lichess_client.board.abort_game(game_id=game["gameId"])
 
 def createGame(json_data, lichess_client, lichess_client_opponent, self_log=default_log):
-    """Return whether a public seek, direct challenge or AI game was created."""
+    """Create a direct challenge or AI game without opening a long-lived seek."""
     opponent = json_data.get("opponentname")
     response = {
         "type": "createdGameId",
@@ -320,39 +322,30 @@ def createGame(json_data, lichess_client, lichess_client_opponent, self_log=defa
     increment = json_data.get("increment", 0)
     rated = json_data.get("rated", False)
     try:
-        if opponent == "random":
-            lichess_client.board.seek(
-                time=json_data.get("time_m", 15),
-                increment=increment,
-                rated=rated,
-                color=color,
-            )
-            response.update(kind="seek", id="seek", status="success", error="")
+        username, level = parse_username_string(opponent)
+        options = {
+            "clock_limit": json_data.get("time_s", 600),
+            "clock_increment": increment,
+            "color": color,
+            "variant": "standard",
+        }
+        if level:
+            game = lichess_client.challenges.create_ai(level=level, **options)
+            resource_id = game.get("id", "")
+            kind = "game"
         else:
-            username, level = parse_username_string(opponent)
-            options = {
-                "clock_limit": json_data.get("time_s", 600),
-                "clock_increment": increment,
-                "color": color,
-                "variant": "standard",
-            }
-            if level:
-                game = lichess_client.challenges.create_ai(level=level, **options)
-                resource_id = game.get("id", "")
-                kind = "game"
-            else:
-                challenge = lichess_client.challenges.create(username=username, rated=rated, **options)
-                resource_id = challenge.get("id", "")
-                kind = "challenge"
-            if isinstance(resource_id, str) and len(resource_id) == 8:
-                response.update(kind=kind, id=resource_id, status="success", error="")
-                # A failed auto-accept still leaves the successfully created challenge pending.
-                if kind == "challenge" and json_data.get("otb") == "yes" and lichess_client_opponent is not None:
-                    try:
-                        lichess_client_opponent.challenges.accept(resource_id)
-                    except Exception as error:
-                        self_log(f"Automatic accept failed ({type(error).__name__})", level="WARNING")
-                        response["error"] = "Challenge sent. Automatic accept failed."
+            challenge = lichess_client.challenges.create(username=username, rated=rated, **options)
+            resource_id = challenge.get("id", "")
+            kind = "challenge"
+        if isinstance(resource_id, str) and len(resource_id) == 8:
+            response.update(kind=kind, id=resource_id, status="success", error="")
+            # A failed auto-accept still leaves the successfully created challenge pending.
+            if kind == "challenge" and json_data.get("otb") == "yes" and lichess_client_opponent is not None:
+                try:
+                    lichess_client_opponent.challenges.accept(resource_id)
+                except Exception as error:
+                    self_log(f"Automatic accept failed ({type(error).__name__})", level="WARNING")
+                    response["error"] = "Challenge sent. Automatic accept failed."
     except Exception as error:
         self_log(f"Create game failed ({type(error).__name__})", level="WARNING")
     return json.dumps(response)

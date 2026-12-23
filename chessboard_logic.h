@@ -378,6 +378,34 @@ inline std::string repetition_key(const chess_validator::TableState &position) {
     return fen.substr(0, en_passant + 1) + "-";
 }
 
+inline bool same_player(std::string_view left, std::string_view right) {
+    return std::equal(left.begin(), left.end(), right.begin(), right.end(),
+        [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); });
+}
+
+inline bool supported_online_position(const std::string &variant, const std::string &fen) {
+    if (variant != "standard") return false;
+    if (fen.empty() || fen == "startpos") return true;
+    chess_validator::TableState initial;
+    return chess_validator::get_table_state(fen.c_str(), &initial) &&
+           repetition_key(initial) == repetition_key(starting_position());
+}
+
+// Replay the server history independently of the pieces already moved on the board.
+inline std::optional<std::string> online_pgn(const std::vector<std::string> &moves) {
+    auto position = starting_position();
+    std::string pgn;
+    for (const auto &uci : moves) {
+        const auto san = move_san(position, uci);
+        if (san.empty()) return std::nullopt;
+        if (!pgn.empty()) pgn += ' ';
+        if (white_to_move(position)) pgn += std::to_string(position.move_counter) + ". ";
+        pgn += san;
+        position = chess_validator::apply_move(&position, uci.c_str());
+    }
+    return pgn;
+}
+
 }  // namespace chessboard_logic
 
 #endif

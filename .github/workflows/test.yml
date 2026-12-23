@@ -1,0 +1,47 @@
+name: Test chessboard
+on: [push, pull_request]
+
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r ha_lichess_adapter/requirements.txt
+      - run: python -B -m unittest discover -s tests -v
+      - run: |
+          g++ -std=c++17 -funsigned-char -Wall -Wextra -Werror -I . tests/test_chessboard.cpp -o "$RUNNER_TEMP/chessboard-test"
+          "$RUNNER_TEMP/chessboard-test"
+
+  firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'esphome==2026.12.2'
+      - name: Generate ESPHome build fixtures
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import json
+          import re
+          import yaml
+
+          config = Path("chessboard.yaml").read_text()
+          keys = sorted(set(re.findall(r"!secret\s+(\w+)", config)))
+          values = {key: f"ci-{key}" for key in keys}
+          # ESPHome inserts global initial values directly into C++.
+          for key in re.findall(r"initial_value: !secret\s+(\w+)", config):
+              values[key] = json.dumps(values[key])
+          values.update(
+              mqtt_port=8883,
+              mqtt_broker="mqtt.example.invalid",
+              telegram_cheesboard_url="https://telegram.example.invalid/sendMessage",
+          )
+          Path("secrets.yaml").write_text(yaml.safe_dump(values))
+          PY
+      - run: esphome compile chessboard.yaml

@@ -255,6 +255,25 @@ void test_fen_and_results() {
     assert(draw("k7/2Q5/2K5/8/8/8/8/8 b - - 0 1") == DRAW_REASON::STALEMATE);
 }
 
+void test_mating_material_by_color() {
+    using namespace chess_validator;
+    const auto insufficient = [](const char *fen, int color) {
+        return has_insufficient_mating_material(position_from_fen(fen), color);
+    };
+
+    const char *queen_against_king = "4k3/8/8/8/8/8/Q7/4K3 w - - 0 1";
+    assert(insufficient(queen_against_king, COLOR_BLACK));
+    assert(!insufficient(queen_against_king, COLOR_WHITE));
+    auto active_position = position_from_fen(queen_against_king);
+    assert(get_draw_reason(&active_position) == DRAW_REASON::NO_DRAW);
+
+    assert(insufficient("1n2k3/8/8/8/8/8/Q7/4K3 w - - 0 1", COLOR_BLACK));
+    assert(!insufficient("1n2k3/8/8/8/8/8/R7/4K3 w - - 0 1", COLOR_BLACK));
+    assert(insufficient("4k3/8/8/8/8/8/8/1B2K3 b - - 0 1", COLOR_WHITE));
+    assert(!insufficient("4k3/p7/8/8/8/8/8/1B2K3 b - - 0 1", COLOR_WHITE));
+    assert(!insufficient("4k3/8/8/8/8/8/8/NN2K3 b - - 0 1", COLOR_WHITE));
+}
+
 void test_repetition() {
     const auto repetition_key = [](const char *fen) {
         return chessboard_logic::repetition_key(position_from_fen(fen));
@@ -308,6 +327,7 @@ int main() {
     test_san_disambiguation();
     test_fen_fields_and_move_notation();
     test_fen_and_results();
+    test_mating_material_by_color();
     test_repetition();
     test_clock_and_online_history();
 }

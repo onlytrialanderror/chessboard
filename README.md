@@ -27,9 +27,12 @@ The [technical documentation](docs/architecture.md) follows a move from the Hall
 | --- | --- |
 | Wi-Fi | `wifi_ssid`, `wifi_password` |
 | MQTT | `mqtt_broker`, `mqtt_port`, `mqtt_user`, `mqtt_password` |
-| Lichess accounts | `chessboard_player_a` through `chessboard_player_d`, `chessboard_token_a` through `chessboard_token_d`, `chessboard_secret_key` |
-| Opponents and menu presets | `chessboard_opponent_a` through `chessboard_opponent_g`, `chessboard_preset_a` through `chessboard_preset_c` |
+| Lichess accounts | `chessboard_player_0` through `chessboard_player_5`, `chessboard_token_0` through `chessboard_token_5`, `chessboard_secret_key` |
+| Opponents and menu presets | `chessboard_opponent_0` through `chessboard_opponent_6`, `chessboard_preset_0` through `chessboard_preset_3` |
+| ESPHome web interface | `chessboard_web_username`, `chessboard_web_password` |
 | Telegram PGN export | `telegram_cheesboard_url`, `telegram_cheesboard_chat_id_a`, `telegram_cheesboard_chat_id_b` |
+
+For older installations, rename the lettered keys in order, starting with `a` → `0`, and supply the additional numbered slots. Give each option a distinct value so ESPHome can identify the selected account or opponent. In the ESPHome secrets file, write the token and shared-key values as quoted C++ strings, for example `'"example-value"'`. In the AppDaemon secrets file, use the same shared key without the embedded double quotes. Set the web credentials before validating or flashing. For Telegram export, use an HTTPS endpoint with a certificate trusted by ESPHome.
 
 The Telegram keys are spelled `cheesboard` in the firmware. Keep credentials, tokens, and the local `secrets.yaml` in the deployment environment.
 
@@ -39,7 +42,7 @@ After startup, the ESPHome web interface shows game settings, the board, PGN, FE
 
 1. Copy the three Python files from [ha_lichess_adapter/](ha_lichess_adapter/) into AppDaemon's apps directory and register the app using the entry in [apps.yaml](ha_lichess_adapter/apps.yaml).
 2. Install the Python dependencies from [requirements.txt](ha_lichess_adapter/requirements.txt) in the AppDaemon runtime.
-3. Set the same `chessboard_secret_key` as the board in the `/config/secrets.yaml` visible to AppDaemon. Add a nested `mqtt` section with `host`, `port`, `username`, `password`, and optionally `client_id`. For a TLS broker, set `mqtt_tls: true`. The adapter reads the CA certificate from `/config/hivemq.pem` by default. Set `mqtt_ca_cert` to use a different path.
+3. Set the same `chessboard_secret_key` as the board in the `/config/secrets.yaml` visible to AppDaemon. Add a nested `mqtt` section with `host`, `port`, `username`, `password`, and optionally `client_id`. For a TLS broker, set `mqtt_tls: true` in the same `mqtt` section. The adapter reads the CA certificate from `/config/mqttcert.pem` by default. Set `mqtt_ca_cert` to use a different path.
 4. Connect the firmware and adapter to the same MQTT broker. The current firmware configuration enables MQTT TLS and certificate verification. The firmware and adapter each read their own MQTT settings.
 
 ## Validate and test locally
@@ -61,7 +64,7 @@ g++ -std=c++17 -funsigned-char -Wall -Wextra -I . tests/test_chessboard.cpp -o .
 ../test_chessboard
 ```
 
-The host tests cover chess rules, selected firmware lambdas, and the adapter's behavior with test data. Use the physical board to check boot, Wi-Fi, square mapping, displays, buttons, and communication with a running broker.
+The host tests cover chess rules, selected firmware lambdas, and the adapter's behavior with test data. GitHub Actions also builds ESPHome with generated fixture values. Use the physical board to check boot, Wi-Fi, square mapping, displays, buttons, and communication with a running broker. If I²C devices are missing, check the SDA/SCL wiring, pull-ups, and response at the configured 200 kHz. The web interface reports whether the last Hall scan was valid.
 
 ## License
 
