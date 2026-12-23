@@ -117,9 +117,6 @@ captive_portal:
 # -----------------------------------------------------------------------------
 web_server:
   port: 80
-  auth:
-    username: !secret chessboard_web_username
-    password: !secret chessboard_web_password
   include_internal: False
   version: 3
   log: false
