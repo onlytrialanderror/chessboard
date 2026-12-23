@@ -16,8 +16,12 @@ class StoreMoveTests(unittest.TestCase):
         def action(script_id):
             # Compile the actual ESPHome lambdas so the test observes changes to their guards.
             script = source.split(f"  - id: {script_id}", 1)[1].split("\n  - id:", 1)[0]
-            body = script.split("      - lambda: |-\n", 1)[1].split("\n  # Script:", 1)[0]
-            return dedent(body)
+            lines = []
+            for line in script.split("      - lambda: |-\n", 1)[1].splitlines():
+                if line.strip() and not line.startswith("          "):
+                    break
+                lines.append(line)
+            return dedent("\n".join(lines))
 
         test = r"""
 #include <cassert>
@@ -31,6 +35,7 @@ class StoreMoveTests(unittest.TestCase):
 bool move_to_store_flag = false, game_running = true, game_finished = false, game_paused = false;
 bool lichess_game_running = false, lichess_snapshot_ready = true, lichess_restore_before_retry = false;
 bool lichess_is_my_color_white = true, lichess_opponent_at_board = false, validator_enabled = true;
+bool lichess_resync_required = false;
 std::string current_move_uci_lichess, default_pawn_promotion_to = "Q", display_message_white, display_message_black;
 int oled_white_acitve_page = 0, oled_black_acitve_page = 0;
 char white_led = '?';
@@ -102,12 +107,11 @@ struct EmptyScript {
 } led_all_turn_off, fen_position_previous_string_sensor,
   timer_white, timer_black, oled_show_page_clock, update_chess_board, last_move_pgn_sensor,
   led_update_color_to_move, led_black_turn_off, led_white_turn_off, led_black_green, led_black_red,
-  clear_display_messages;
+  clear_display_messages, beep_short, redraw_displays;
 struct WhiteLED {
     char color;
     void execute() { white_led = color; }
 } led_white_green{'g'}, led_white_red{'r'};
-struct { void execute(bool) {} } lichess_show_next_move;
 struct {
     void execute(const std::string &result, const std::string &) {
         outcome = result;
@@ -130,6 +134,12 @@ struct {
 CLEAR_STAGED_ACTION
     }
 } clear_staged_move;
+
+struct {
+    void execute(bool force) {
+NEXT_MOVE_ACTION
+    }
+} lichess_show_next_move;
 
 struct {
     void execute() {
@@ -248,6 +258,35 @@ void test_castling_transition() {
     assert(!game.preview && last_move_pgn == "O-O" && written_pgn_moves == 1);
 }
 
+void test_online_move_display() {
+    assert(chess_validator::get_table_state("4k3/8/8/8/8/8/4K3/R6R w - - 0 1", &game.committed));
+    game_running = true;
+    game_finished = false;
+    lichess_game_running = true;
+    lichess_snapshot_ready = true;
+    lichess_is_my_color_white = false;
+    lichess_pending_move.clear();
+    lichess_played_moves.clear();
+    lichess_server_moves = {"a1d1", "e8f7"};
+    current_move_uci_lichess.clear();
+    expected_fullmove = 1;
+    written_pgn_moves = 0;
+    display_message_white.clear();
+
+    lichess_show_next_move.execute(false);
+    assert(current_move_uci_lichess == "a1d1");
+    assert(display_message_black == R"({"n_lines": 1, "line_0": "Rad1"})");
+    assert(oled_black_acitve_page == 2 && display_message_white.empty());
+    assert(!game.preview && written_pgn_moves == 0);
+
+    // The following SAN is calculated after the first server move is played on the board.
+    sense_move("a1d1", 1);
+    main_loop();
+    assert(written_pgn_moves == 1 && last_move_pgn == "Rad1");
+    assert(current_move_uci_lichess == "e8f7");
+    assert(display_message_black == R"({"n_lines": 1, "line_0": "Kf7"})");
+}
+
 int main() {
     voltage_field_detection_threshold.fill(0.5f);
     for (int square = 0; square < 64; ++square) hall_sensor_order[square] = square;
@@ -352,6 +391,7 @@ int main() {
     assert(full_pgn.find("[UTCDate") == std::string::npos);
 
     test_castling_transition();
+    test_online_move_display();
 }
 """
         with tempfile.TemporaryDirectory() as directory:
@@ -364,6 +404,7 @@ int main() {
                 "LOOP_ACTION": action("main_loop"),
                 "CLOCK_BUTTON_ACTION": action("clock_button_pressed"),
                 "CLEAR_STAGED_ACTION": action("clear_staged_move"),
+                "NEXT_MOVE_ACTION": action("lichess_show_next_move"),
                 "VALIDATOR_ACTION": action("move_validator"),
                 "LED_ACTION": action("led_update_valid_move"),
                 "RECORD_START_ACTION": action("record_game_start"),

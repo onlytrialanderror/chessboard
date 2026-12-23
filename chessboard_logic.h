@@ -204,6 +204,26 @@ inline std::string move_pgn(const chess_validator::TableState &before, const std
     return pgn;
 }
 
+inline char move_check_suffix(chess_validator::TableState &after) {
+    using namespace chess_validator;
+    if (!is_king_in_check(&after, after.next_color_to_play)) return '\0';
+    return is_check_mate(&after) ? '#' : '+';
+}
+
+// Format the next server move from the position before it is played on the board.
+inline std::string move_san(const chess_validator::TableState &before, const std::string &uci) {
+    using namespace chess_validator;
+    if (is_move_invalid(&before, uci.c_str()) != VALID) return {};
+
+    const int from = get_index_from_notation(uci.c_str());
+    const int to = get_index_from_notation(uci.c_str() + 2);
+    auto san = move_pgn(before, uci, from, to, castling_rook_index(before, from, to),
+                        en_passant_capture_index(before, from, to), true);
+    auto after = apply_move(&before, uci.c_str());
+    if (const char suffix = move_check_suffix(after)) san += suffix;
+    return san;
+}
+
 // Reject incomplete sensor patterns without setting a rule error. When a complete
 // candidate fails the rule check, reason tells the firmware what to show on the OLED.
 inline std::optional<BoardMove> prepare_board_move(
@@ -264,15 +284,11 @@ inline std::optional<BoardMove> prepare_board_move(
 
     BoardMove move{after, uci, move_pgn(before, uci, from, to, rook, captured, check_rules)};
     if (check_rules) {
-        if (is_king_in_check(&move.position, move.position.next_color_to_play)) {
-            if (is_check_mate(&move.position)) {
-                move.pgn += '#';
-                move.result = white_to_move(before) ? "1-0" : "0-1";
-            } else {
-                move.pgn += '+';
-            }
-        }
-        if (move.result[0] == '\0' && get_draw_reason(&move.position) != NO_DRAW) {
+        const char suffix = move_check_suffix(move.position);
+        if (suffix) move.pgn += suffix;
+        if (suffix == '#') {
+            move.result = white_to_move(before) ? "1-0" : "0-1";
+        } else if (get_draw_reason(&move.position) != NO_DRAW) {
             move.result = "1/2-1/2";
         }
     }

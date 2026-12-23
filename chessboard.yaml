@@ -3314,7 +3314,10 @@ script:
             id(clear_staged_move).execute();
           }
 
-          const std::string message = "{\"n_lines\": 2, \"line_0\": \"Play on board\", \"line_1\": \"" + next + "\"}";
+          const auto &position = chessboard_logic::game_position().committed;
+          const auto san = chessboard_logic::move_san(position, next);
+          // The single-line message uses the larger font on either OLED.
+          const std::string message = "{\"n_lines\": 1, \"line_0\": \"" + (san.empty() ? next : san) + "\"}";
           if (id(lichess_is_my_color_white) || id(lichess_opponent_at_board)) {
             id(display_message_white) = message;
             id(oled_white_acitve_page) = 2;

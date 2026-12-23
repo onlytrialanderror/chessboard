@@ -82,6 +82,7 @@ void test_special_moves_from_sensors() {
     sensors[61] = 1;
     const auto castle = preview_move(castling, sensors);
     assert(castle && castle->pgn == "O-O");
+    assert(chessboard_logic::move_san(castling, "e1g1") == "O-O");
     assert(std::string(chess_validator::to_fen_string(&castle->position)) ==
            "r3k2r/8/8/8/8/8/8/R4RK1 b kq - 8 11");
 
@@ -109,6 +110,7 @@ void test_special_moves_from_sensors() {
     const auto ep_capture = preview_move(ep, sensors);
     assert(ep_capture && ep_capture->uci == "e5d6");
     assert(ep_capture->pgn == "exd6");
+    assert(chessboard_logic::move_san(ep, "e5d6") == "exd6");
     assert(std::string(chess_validator::to_fen_string(&ep_capture->position)) ==
            "4k3/8/3P4/8/8/8/8/4K3 b - - 0 2");
 
@@ -120,6 +122,8 @@ void test_special_moves_from_sensors() {
     const auto knight = preview_move(promotion, sensors, "a7a8n");
     assert(queen && queen->uci == "a7a8q" && queen->pgn == "a8=Q+");
     assert(knight && knight->uci == "a7a8n" && knight->pgn == "a8=N");
+    assert(chessboard_logic::move_san(promotion, "a7a8q") == "a8=Q+");
+    assert(chessboard_logic::move_san(promotion, "a7a8n") == "a8=N");
     assert(std::string(chess_validator::to_fen_string(&knight->position)) ==
            "N3k3/8/8/8/8/8/8/4K3 b - - 0 8");
     assert(std::string(knight->result) == "1/2-1/2");
@@ -130,6 +134,7 @@ void test_special_moves_from_sensors() {
     sensors[14] = 1;
     const auto mate = preview_move(before_mate, sensors);
     assert(mate && mate->pgn == "Qg7#" && std::string(mate->result) == "1-0");
+    assert(chessboard_logic::move_san(before_mate, "f7g7") == "Qg7#");
 }
 
 void test_unchecked_board_move() {
@@ -188,6 +193,7 @@ void test_san_disambiguation() {
         sensors[from] = 0;
         const auto move = preview_move(position, sensors);
         assert(move);
+        assert(chessboard_logic::move_san(position, uci) == move->pgn);
         return move->pgn;
     };
     assert(notation("4k3/8/8/8/8/8/4K3/R6R w - - 0 1", "a1d1") == "Rad1");
@@ -195,6 +201,7 @@ void test_san_disambiguation() {
     assert(notation("4k3/8/8/1N6/8/1N3N2/8/4K3 w - - 0 1", "b3d4") == "Nb3d4");
     // The e3 knight is pinned by the e8 rook, so the other knight needs no qualifier.
     assert(notation("k3r3/8/8/8/8/2N1N3/8/4K3 w - - 0 1", "c3d5") == "Nd5");
+    assert(chessboard_logic::move_san(chessboard_logic::starting_position(), "e2e5").empty());
 }
 
 void test_fen_fields_and_move_notation() {

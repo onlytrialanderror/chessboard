@@ -155,7 +155,7 @@ The API response and the board stream update can arrive in either order. The fir
 
 ### Opponent moves and recovery
 
-When the server move list is longer than the list of moves already made on the physical board, `lichess_show_next_move` displays the next UCI move with `Play on board`. Once the sensor readings match the resulting position for that exact move, `store_move` commits it automatically. After reconnecting, the same process lets the player catch up with multiple moves already recorded by the server.
+When the server move list is longer than the list of moves already made on the physical board, `lichess_show_next_move` displays the next move in SAN on one large line. SAN uses the last confirmed position to distinguish pieces that can reach the same square, as in `Rad1`. The firmware tracks the original UCI move for matching the sensor readings. If SAN cannot be calculated from the confirmed position, the display falls back to UCI. Once the sensor readings match the resulting position, `store_move` commits it automatically. After reconnecting, the same process lets the player catch up with multiple moves already recorded by the server.
 
 | Situation | Firmware behavior |
 | --- | --- |
