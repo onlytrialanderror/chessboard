@@ -2642,9 +2642,11 @@ script:
   - id: reset_board_position
     then:
       - lambda: |-
-          chessboard_logic::game_position().preview.reset();
-          chessboard_logic::game_position().committed = chessboard_logic::starting_position();
-          id(fen_position_history) = {chessboard_logic::repetition_key(chessboard_logic::game_position().committed)};
+          auto &game = chessboard_logic::game_position();
+          game.preview.reset();
+          game.castling = {};
+          game.committed = chessboard_logic::starting_position();
+          id(fen_position_history) = {chessboard_logic::repetition_key(game.committed)};
           id(update_chess_board).execute();
           id(fen_position_previous_string_sensor).update();
 
@@ -2744,7 +2746,8 @@ script:
     then:
       - lambda: |-
           if (!id(move_to_store_flag)) return;
-          auto &preview = chessboard_logic::game_position().preview;
+          auto &game = chessboard_logic::game_position();
+          auto &preview = game.preview;
           if (!preview || !id(game_running) || id(game_finished)) {
             id(move_to_store_flag) = false;
             return;
@@ -2769,7 +2772,7 @@ script:
             if (id(game_finished)) return;
           }
 
-          auto &position = chessboard_logic::game_position().committed;
+          auto &position = game.committed;
           // Save the mover and move number before replacing the position for PGN and the clock.
           const bool white_moved = chessboard_logic::white_to_move(position);
           const int fullmove = position.move_counter;
@@ -2779,6 +2782,7 @@ script:
           const char *result = preview->result;
           position = preview->position;
           preview.reset();
+          game.castling = {};
 
           if (online) {
             id(lichess_played_moves).push_back(last_move);
@@ -2831,9 +2835,10 @@ script:
   - id: clear_staged_move
     then:
       - lambda: |-
-          auto &preview = chessboard_logic::game_position().preview;
-          const bool had_preview = preview.has_value() && !id(lichess_game_running);
-          preview.reset();
+          auto &game = chessboard_logic::game_position();
+          const bool had_preview = game.preview.has_value() && !id(lichess_game_running);
+          game.preview.reset();
+          game.castling = {};
           if (had_preview) {
             id(update_chess_board).execute();
             id(last_move_pgn_sensor).update();
@@ -2844,7 +2849,8 @@ script:
       - lambda: |-
           if (!id(game_running)) return;
           const bool online = id(lichess_game_running);
-          const auto &position = chessboard_logic::game_position().committed;
+          auto &game = chessboard_logic::game_position();
+          const auto &position = game.committed;
           const bool white = chessboard_logic::white_to_move(position);
           // A remote opponent's move comes from the server list. With both players at
           // the board, their clock buttons can also submit moves on their own turns.
@@ -2852,18 +2858,19 @@ script:
           if (online && expected.empty() && !id(lichess_opponent_at_board) &&
               white != id(lichess_is_my_color_white)) return;
 
-          auto &preview = chessboard_logic::game_position().preview;
+          auto &preview = game.preview;
           const bool had_preview = preview.has_value();
           const auto &observed = id(raw_position_current);
           const auto changes = chessboard_logic::compare_board(position, observed);
+          const bool misplaced_rook = game.castling.observe_misplaced_rook(position, observed, changes);
           const char promotion = std::tolower(id(default_pawn_promotion_to).front());
-          chess_validator::INVALID_REASON reason;
-          preview = chessboard_logic::prepare_board_move(position, observed, changes,
-              promotion, expected, id(validator_enabled), reason);
+          auto reason = chess_validator::VALID;
+          preview = misplaced_rook ? std::nullopt : chessboard_logic::prepare_board_move(
+              position, observed, changes, promotion, expected, id(validator_enabled), reason);
 
           if (!preview) {
             id(move_to_store_flag) = false;
-            const char *warning = nullptr;
+            const char *warning = misplaced_rook ? "Finish castling" : nullptr;
             if (reason == chess_validator::INVALID_UNIT_MOVE) warning = "INVALID_UNIT_MOVE";
             if (reason == chess_validator::KING_IN_CHECK) warning = "KING_IN_CHECK";
             if (warning) {

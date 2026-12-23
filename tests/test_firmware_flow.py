@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class StoreMoveTests(unittest.TestCase):
-    def test_clock_increment_and_online_commit(self):
+    def test_move_confirmation_and_export(self):
         source = (ROOT / "chessboard.yaml").read_text()
 
         def action(script_id):
@@ -27,8 +27,13 @@ class StoreMoveTests(unittest.TestCase):
 #include "chessboard_logic.h"
 
 #define id(name) name
+#define ESP_LOGW(...) ((void)0)
 bool move_to_store_flag = false, game_running = true, game_finished = false, game_paused = false;
 bool lichess_game_running = false, lichess_snapshot_ready = true, lichess_restore_before_retry = false;
+bool lichess_is_my_color_white = true, lichess_opponent_at_board = false, validator_enabled = true;
+std::string current_move_uci_lichess, default_pawn_promotion_to = "Q", display_message_white, display_message_black;
+int oled_white_acitve_page = 0, oled_black_acitve_page = 0;
+char white_led = '?';
 const int time_control_increment = 10;
 uint32_t clock_white_ms = 899000, clock_black_ms = 900000, clock_updated_at = 0;
 uint32_t clock_button_at = 0, fake_now = 0;
@@ -49,7 +54,7 @@ float voltage_field_drift = 0, loop_min_voltage_occupied[1]{}, loop_max_voltage_
 int loop_max_deviation_field_idx[1]{};
 bool debug_mode = false;
 int median_array_index = 0;
-int written_pgn_moves = 0;
+int written_pgn_moves = 0, expected_fullmove = 1;
 std::string outcome;
 std::string game_result, pgn_history = "1. e4", full_pgn;
 const int time_control_duration = 900;
@@ -96,7 +101,12 @@ struct EmptyScript {
     void update() {}
 } led_all_turn_off, fen_position_previous_string_sensor,
   timer_white, timer_black, oled_show_page_clock, update_chess_board, last_move_pgn_sensor,
-  led_update_color_to_move, led_update_valid_move, clear_display_messages;
+  led_update_color_to_move, led_black_turn_off, led_white_turn_off, led_black_green, led_black_red,
+  clear_display_messages;
+struct WhiteLED {
+    char color;
+    void execute() { white_led = color; }
+} led_white_green{'g'}, led_white_red{'r'};
 struct { void execute(bool) {} } lichess_show_next_move;
 struct {
     void execute(const std::string &result, const std::string &) {
@@ -109,20 +119,29 @@ struct {
 } inform_game_over;
 struct {
     void execute(bool white, int fullmove) {
-        assert(fullmove == 1 && white == (written_pgn_moves == 0));
+        assert(fullmove == expected_fullmove && white == (written_pgn_moves == 0));
         ++written_pgn_moves;
     }
 } update_pgn_history;
 struct { void execute() { lichess_pending_move = game.preview->uci; } } lichess_make_move;
-struct { void execute() { game.preview.reset(); } } clear_staged_move;
 
 struct {
     void execute() {
-        chess_validator::INVALID_REASON reason;
-        game.preview = chessboard_logic::prepare_board_move(game.committed, raw_position_current,
-            chessboard_logic::compare_board(game.committed, raw_position_current), 'q', {}, true, reason);
+CLEAR_STAGED_ACTION
+    }
+} clear_staged_move;
+
+struct {
+    void execute() {
+VALIDATOR_ACTION
     }
 } move_validator;
+
+struct {
+    void execute() {
+LED_ACTION
+    }
+} led_update_valid_move;
 
 struct {
     void execute() {
@@ -166,12 +185,67 @@ void press_clock(bool white) {
 CLOCK_BUTTON_ACTION
 }
 
-void sense_move(const char *move, int color) {
+void set_physical_board() {
     for (int square = 0; square < 64; ++square) {
         physical_board[square] = chessboard_logic::occupied_color(game.committed.map[square]);
     }
+}
+
+void sense_move(const char *move, int color) {
+    set_physical_board();
     physical_board[chess_validator::get_index_from_notation(move)] = 0;
     physical_board[chess_validator::get_index_from_notation(move + 2)] = color;
+}
+
+void test_castling_transition() {
+    const char *fen = "r2qkbnr/pbpn1ppp/1p1p4/1B2p3/4P3/1P3N2/PBPP1PPP/RN1QK2R w KQkq - 4 6";
+    assert(chess_validator::get_table_state(fen, &game.committed));
+    written_pgn_moves = 0;
+    expected_fullmove = 6;
+
+    // Sample the king on g1 while the rook is still on h1, then lift that rook.
+    const int e1 = chess_validator::get_index_from_notation("e1");
+    const int f1 = chess_validator::get_index_from_notation("f1");
+    const int h1 = chess_validator::get_index_from_notation("h1");
+    sense_move("e1g1", 1);
+    main_loop();
+    assert(!game.preview);
+    physical_board[h1] = 0;
+    main_loop();
+
+    // The final pattern matches Rg1, but the earlier scan showed which piece moved.
+    physical_board[e1] = 1;
+    main_loop();
+    assert(!game.preview && white_led == 'r');
+    assert(display_message_white.find("Finish castling") != std::string::npos);
+    press_clock(true);
+    assert(!move_to_store_flag && written_pgn_moves == 0);
+    assert(std::string(chess_validator::to_fen_string(&game.committed)) == fen);
+
+    // Moving the misplaced rook to f1 completes the castle without a full reset.
+    physical_board[e1] = 0;
+    physical_board[f1] = 1;
+    main_loop();
+    assert(game.preview && game.preview->pgn == "O-O" && white_led == 'g');
+
+    // Restoring the starting occupancy clears the observation, so Rg1 remains legal.
+    set_physical_board();
+    main_loop();
+    sense_move("h1g1", 1);
+    main_loop();
+    assert(game.preview && game.preview->uci == "h1g1" && white_led == 'g');
+
+    // The correct castle can also be detected without a separate king-only scan.
+    set_physical_board();
+    main_loop();
+    sense_move("e1g1", 1);
+    physical_board[h1] = 0;
+    physical_board[f1] = 1;
+    main_loop();
+    assert(game.preview && game.preview->uci == "e1g1" && white_led == 'g');
+    press_clock(true);
+    main_loop();
+    assert(!game.preview && last_move_pgn == "O-O" && written_pgn_moves == 1);
 }
 
 int main() {
@@ -276,6 +350,8 @@ int main() {
     export_pgn();
     assert(full_pgn.find("[Date \"????.??.??\"]") != std::string::npos);
     assert(full_pgn.find("[UTCDate") == std::string::npos);
+
+    test_castling_transition();
 }
 """
         with tempfile.TemporaryDirectory() as directory:
@@ -287,6 +363,9 @@ int main() {
                 "STORE_ACTION": action("store_move"),
                 "LOOP_ACTION": action("main_loop"),
                 "CLOCK_BUTTON_ACTION": action("clock_button_pressed"),
+                "CLEAR_STAGED_ACTION": action("clear_staged_move"),
+                "VALIDATOR_ACTION": action("move_validator"),
+                "LED_ACTION": action("led_update_valid_move"),
                 "RECORD_START_ACTION": action("record_game_start"),
                 "PGN_ACTION": action("create_full_pgn"),
             }

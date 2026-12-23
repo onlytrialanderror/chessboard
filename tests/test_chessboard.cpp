@@ -151,6 +151,33 @@ void test_unchecked_board_move() {
            "4k3/8/8/8/3K4/8/1R6/7R b - - 4 2");
 }
 
+void test_castling_observation_and_king_safety() {
+    // The king must be safe on e1, f1 and g1, and White must retain the right.
+    assert(is_move_invalid("k3r3/8/8/8/8/8/8/4K2R w K - 0 1", "e1g1") != VALID);
+    assert(is_move_invalid("k4r2/8/8/8/8/8/8/4K2R w K - 0 1", "e1g1") != VALID);
+    assert(is_move_invalid("k5r1/8/8/8/8/8/8/4K2R w K - 0 1", "e1g1") != VALID);
+    assert(is_move_invalid("k7/8/8/8/8/8/8/4K2R w - - 0 1", "e1g1") != VALID);
+
+    // Mirror the same observation for Black on the queenside.
+    const auto position = position_from_fen("r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1");
+    auto sensors = sensed_board(position);
+    chessboard_logic::CastlingObservation castling;
+    const auto misplaced_rook = [&] {
+        return castling.observe_misplaced_rook(position, sensors, chessboard_logic::compare_board(position, sensors));
+    };
+    sensors[4] = 0;
+    sensors[2] = -1;
+    assert(!misplaced_rook());
+    sensors[0] = 0;
+    sensors[4] = -1;
+    assert(misplaced_rook());
+    sensors[4] = 0;
+    sensors[3] = -1;
+    assert(!misplaced_rook());
+    const auto move = preview_move(position, sensors);
+    assert(move && move->uci == "e8c8" && move->pgn == "O-O-O");
+}
+
 void test_san_disambiguation() {
     const auto notation = [](const char *fen, const char *uci) {
         const auto position = position_from_fen(fen);
@@ -270,6 +297,7 @@ int main() {
     test_board_move_preview();
     test_special_moves_from_sensors();
     test_unchecked_board_move();
+    test_castling_observation_and_king_safety();
     test_san_disambiguation();
     test_fen_fields_and_move_notation();
     test_fen_and_results();

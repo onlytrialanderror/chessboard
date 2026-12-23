@@ -110,6 +110,34 @@ inline BoardChanges compare_board(const chess_validator::TableState &position,
     return changes;
 }
 
+struct CastlingObservation {
+    int king_destination = -1;
+    int rook_origin = -1;
+
+    bool observe_misplaced_rook(const chess_validator::TableState &position,
+                                const std::array<int, 64> &observed, const BoardChanges &changes) {
+        const int mover = white_to_move(position) ? 1 : -1;
+        if (king_destination >= 0 && observed[king_destination] != mover) {
+            *this = {};
+        }
+        if (changes.changed_squares != 2 || changes.departures != 1 || changes.arrivals != 1) return false;
+
+        // An isolated two-file king step shows which piece reached the destination.
+        // Keep that observation while the rook is in hand or placed on the wrong square.
+        if (changes.king_from >= 0) {
+            const int rook = chess_validator::castling_rook_index(position, changes.king_from, changes.to);
+            if (rook >= 0) {
+                king_destination = changes.to;
+                rook_origin = rook;
+            }
+        }
+
+        // A rook placed on the king's old square can otherwise look like a rook
+        // move onto the king's destination because the sensors only report color.
+        return changes.from == rook_origin && changes.to == king_destination;
+    }
+};
+
 struct BoardMove {
     // Fully computed candidate position and the fields needed if firmware commits it.
     chess_validator::TableState position;
@@ -122,6 +150,7 @@ struct GamePosition {
     // store_move promotes the preview to the confirmed position after local or server confirmation.
     chess_validator::TableState committed = starting_position();
     std::optional<BoardMove> preview;
+    CastlingObservation castling;
 };
 
 inline GamePosition &game_position() {
