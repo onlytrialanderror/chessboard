@@ -1446,7 +1446,7 @@ select:
       - "Classical (30+0)"
       - "Classical (60+0)"
       - "Classical (90+30)"
-    initial_option: "Rapid (15+10)"
+    initial_option: "Blitz (5+3)"
     on_value:
       then:
         - lambda: |-
@@ -1556,7 +1556,7 @@ select:
       - !secret chessboard_player_3
       - !secret chessboard_player_4
       - !secret chessboard_player_5
-    initial_option: !secret chessboard_player_4
+    initial_option: !secret chessboard_player_1
     on_value:
       then:
         lambda: |-
@@ -1586,7 +1586,7 @@ select:
       - !secret chessboard_opponent_4
       - !secret chessboard_opponent_5
       - !secret chessboard_opponent_6
-    initial_option: !secret chessboard_opponent_5
+    initial_option: random
     on_value:
       then:
         lambda: |-
@@ -1615,7 +1615,7 @@ select:
     options:
       - "rated"
       - "not rated"
-    initial_option: "not rated"
+    initial_option: "rated"
     web_server:
       sorting_group_id: sorting_group_lichess
       sorting_weight: 6
